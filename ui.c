@@ -788,8 +788,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_cal_apply_acb) {
   // toggle applying correction (allow OFF always; allow ON only if valid completed cal)
   if (cal_status & CALSTAT_APPLY)
     cal_status &= ~CALSTAT_APPLY;
-  else if (cal_can_apply(cal_status))
+  else if (cal_can_apply(cal_status)) {
+    cal_eterm_defaults();
     cal_status |= CALSTAT_APPLY;
+  }
   request_to_redraw(REDRAW_CAL_STATUS);
 }
 
