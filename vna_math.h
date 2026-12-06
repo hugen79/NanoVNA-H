@@ -29,6 +29,10 @@
 #define VNA_PI                   3.14159265358979323846f
 #define VNA_TWOPI                6.28318530717958647692f
 
+// Bit-level IEEE-754 float checks (safe under -ffast-math / -ffinite-math-only)
+static inline int vna_isnanf(float x) {union {float f; uint32_t u;} u = {x}; return (u.u & 0x7F800000u) == 0x7F800000u && (u.u & 0x007FFFFFu) != 0u;}
+static inline int vna_isinff(float x) {union {float f; uint32_t u;} u = {x}; return (u.u & 0x7FFFFFFFu) == 0x7F800000u;}
+
 // VNA math used library
 #ifdef __USE_VNA_MATH__
 // Some functions implemented in hardware FPU
@@ -44,8 +48,6 @@ __attribute__((always_inline)) __STATIC_INLINE float vna_fmaf(float x, float y, 
 // square root
 float vna_sqrtf(float x);
 #endif
-// float infinity check
-static inline int vna_isinff(float x) {union {float f; uint32_t u;} u = {x}; return (u.u & 0x7FFFFFFF) == 0x7F800000;}
 // cube root
 float vna_cbrtf(float x);
 // log
@@ -61,7 +63,6 @@ float vna_atan2f_deg(float y, float x);
 float vna_modff(float x, float *iptr);
 #else
 // Use defaults math functions
-#define vna_isinff(x)    ((x) == infinityf())
 #define vna_fabsf        fabsf
 #define vna_sqrtf        sqrtf
 #define vna_cbrtf        cbrtf

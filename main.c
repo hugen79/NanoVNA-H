@@ -1739,8 +1739,13 @@ eterm_calc_es(void)
     float denomr = s11or - s11sr;
     float denomi = s11oi - s11si;
     float d = denomr*denomr+denomi*denomi;
-    cal_data[ETERM_ES][i][0] = (numr*denomr + numi*denomi)/d;
-    cal_data[ETERM_ES][i][1] = (numi*denomr - numr*denomi)/d;
+    if (d <= 1e-12f || vna_isnanf(d)) {
+      cal_data[ETERM_ES][i][0] = 0.0f;
+      cal_data[ETERM_ES][i][1] = 0.0f;
+    } else {
+      cal_data[ETERM_ES][i][0] = (numr*denomr + numi*denomi)/d;
+      cal_data[ETERM_ES][i][1] = (numi*denomr - numr*denomi)/d;
+    }
   }
   cal_status &= ~CALSTAT_OPEN;
   cal_status |= CALSTAT_ES;
@@ -1784,10 +1789,15 @@ eterm_calc_et(void)
     float etr = cal_data[CAL_THRU][i][0] - cal_data[CAL_ISOLN][i][0];
     float eti = cal_data[CAL_THRU][i][1] - cal_data[CAL_ISOLN][i][1];
     float sq = etr*etr + eti*eti;
-    float invr =  etr / sq;
-    float invi = -eti / sq;
-    cal_data[ETERM_ET][i][0] = invr;
-    cal_data[ETERM_ET][i][1] = invi;
+    if (sq <= 1e-12f || vna_isnanf(sq)) {
+      cal_data[ETERM_ET][i][0] = 1.0f;
+      cal_data[ETERM_ET][i][1] = 0.0f;
+    } else {
+      float invr =  etr / sq;
+      float invi = -eti / sq;
+      cal_data[ETERM_ET][i][0] = invr;
+      cal_data[ETERM_ET][i][1] = invi;
+    }
   }
   cal_status &= ~CALSTAT_THRU;
   cal_status |= CALSTAT_ET;
@@ -2004,7 +2014,8 @@ cal_done(void)
   if (!(cal_status & CALSTAT_ES))
     eterm_set(ETERM_ES, 0.0, 0.0);
 
-  cal_status|= CALSTAT_APPLY;
+  if (cal_can_apply(cal_status))
+    cal_status|= CALSTAT_APPLY;
   if (needInterpolate(frequency0, frequency1, sweep_points))
     cal_status|= CALSTAT_INTERPOLATED;
   else
@@ -2105,7 +2116,8 @@ VNA_SHELL_FUNCTION(cmd_cal)
       cal_done();
       return;
     case 6:
-      cal_status |= CALSTAT_APPLY;
+      if (cal_can_apply(cal_status))
+        cal_status |= CALSTAT_APPLY;
       return;
     case 7:
       cal_status &= ~CALSTAT_APPLY;

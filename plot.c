@@ -442,10 +442,22 @@ static void invalidate_rect_func(int x0, int y0, int x1, int y1) {
 // Help functions
 static float get_l(float re, float im) {return (re*re + im*im);}
 static float get_w(int i) {return 2.0f * VNA_PI * getFrequency(i);}
-static float get_s11_r(float re, float im, float z) {return vna_fabsf(2.0f * z * re / get_l(re, im) - z);}
-static float get_s21_r(float re, float im, float z) {return  1.0f * z * re / get_l(re, im) - z;}
-static float get_s11_x(float re, float im, float z) {return -2.0f * z * im / get_l(re, im);}
-static float get_s21_x(float re, float im, float z) {return -1.0f * z * im / get_l(re, im);}
+static float get_s11_r(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? INFINITY : vna_fabsf(2.0f * z * re / l - z);
+}
+static float get_s21_r(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? INFINITY : (1.0f * z * re / l - z);
+}
+static float get_s11_x(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? 0.0f : (-2.0f * z * im / l);
+}
+static float get_s21_x(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? 0.0f : (-1.0f * z * im / l);
+}
 
 //**************************************************************************************
 // LINEAR = |S|
@@ -541,7 +553,10 @@ static float reactance(int i, const float *v) {
 static float mod_z(int i, const float *v) {
   (void) i;
   const float z0 = PORT_Z;
-  return z0 * vna_sqrtf(get_l(1.0f + v[0], v[1]) / get_l(1.0f - v[0], v[1])); // always >= 0
+  float l = get_l(1.0f - v[0], v[1]);
+  if (l == 0.0f)
+    return INFINITY;
+  return z0 * vna_sqrtf(get_l(1.0f + v[0], v[1]) / l); // always >= 0
 }
 
 static float phase_z(int i, const float *v) {
@@ -560,12 +575,16 @@ static float phase_z(int i, const float *v) {
 static float series_c(int i, const float *v) {
   const float zi = reactance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f || zi == 0.0f)
+    return INFINITY;
   return -1.0f / (w * zi);
 }
 
 static float series_l(int i, const float *v) {
   const float zi = reactance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return zi / w;
 }
 
@@ -577,6 +596,8 @@ static float qualityfactor(int i, const float *v) {
   (void) i;
   const float r = 1.0f - get_l(v[0], v[1]);
   const float x = 2.0f * v[1];
+  if (r == 0.0f)
+    return (x == 0.0f) ? 0.0f : INFINITY;
   return vna_fabsf(x / r);
 }
 
@@ -609,7 +630,12 @@ static float susceptance(int i, const float *v) {
 //**************************************************************************************
 static float parallel_r(int i, const float *v) {
 #if 1
-  return 1.0f / conductance(i, v);
+  float g = conductance(i, v);
+  if (g == 0.0f)
+    return INFINITY;
+  if (vna_isinff(g))
+    return 0.0f;
+  return 1.0f / g;
 #else
   (void) i;
   const float re = 1.0f + v[0], im = v[1];
@@ -621,7 +647,10 @@ static float parallel_r(int i, const float *v) {
 
 static float parallel_x(int i, const float *v) {
 #if 1
-  return -1.0f / susceptance(i, v);
+  float b = susceptance(i, v);
+  if (b == 0.0f)
+    return INFINITY;
+  return -1.0f / b;
 #else
   (void) i;
   const float z0 = PORT_Z;
@@ -638,17 +667,26 @@ static float parallel_x(int i, const float *v) {
 static float parallel_c(int i, const float *v) {
   const float yi = susceptance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return yi / w;
 }
 
 static float parallel_l(int i, const float *v) {
   const float xp = parallel_x(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return xp / w;
 }
 
 static float mod_y(int i, const float *v) {
-  return 1.0f / mod_z(i, v); // always >= 0
+  float z = mod_z(i, v);
+  if (z == 0.0f)
+    return INFINITY;
+  if (vna_isinff(z))
+    return 0.0f;
+  return 1.0f / z; // always >= 0
 }
 
 //**************************************************************************************
@@ -673,6 +711,8 @@ static float s21shunt_z(int i, const float *v) {
   (void) i;
   float l1 = get_l(v[0], v[1]);
   float l2 = get_l(1.0f - v[0], v[1]);
+  if (l2 == 0.0f)
+    return INFINITY;
   return 0.5f * PORT_Z * vna_sqrtf(l1 / l2);
 }
 
@@ -690,12 +730,17 @@ static float s21series_z(int i, const float *v) {
   (void) i;
   float l1 = get_l(v[0], v[1]);
   float l2 = get_l(1.0f - v[0], v[1]);
+  if (l1 == 0.0f)
+    return INFINITY;
   return 2.0f * PORT_Z * vna_sqrtf(l2 / l1);
 }
 
 static float s21_qualityfactor(int i, const float *v) {
   (void) i;
-  return vna_fabsf(v[1] / (v[0] - get_l(v[0], v[1])));
+  float d = v[0] - get_l(v[0], v[1]);
+  if (d == 0.0f)
+    return (v[1] == 0.0f) ? 0.0f : INFINITY;
+  return vna_fabsf(v[1] / d);
 }
 
 //**************************************************************************************
