@@ -91,8 +91,8 @@ static float search_peak_value(uint16_t *xp, get_value_t get, bool mode){
       x = i;
     }
   }
-  if (x < 1 || x >= sweep_points - 1) return y2;
   *xp = x;
+  if (x < 1 || x >= sweep_points - 1) return y2;
   float y1 = get(x-1);
   float y3 = get(x+1);
   if (y1 == y3) return y2;

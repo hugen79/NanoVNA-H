@@ -1064,6 +1064,7 @@ duplicate_buffer_to_dump(audio_sample_t *p, size_t n)
 static systime_t ready_time = 0;
 // sweep operation variables
 volatile uint16_t wait_count = 0;
+static uint16_t dsp_wait_reset = 0;
 // i2s buffer must be 2x size (for process one while next buffer filled by DMA)
 static audio_sample_t rx_buffer[AUDIO_BUFFER_LEN * 2];
 
@@ -1073,7 +1074,7 @@ void i2s_lld_serve_rx_interrupt(uint32_t flags) {
   if (wait == 0 || (int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
   uint16_t count = AUDIO_BUFFER_LEN;
   audio_sample_t *p = (flags & STM32_DMA_ISR_TCIF) ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer; // Full or Half transfer complete
-  if (wait >= config._bandwidth+2)      // At this moment in buffer exist noise data, reset and wait next clean buffer
+  if (wait >= dsp_wait_reset)           // At this moment in buffer exist noise data, reset and wait next clean buffer
     reset_dsp_accumerator();
   else
     dsp_process(p, count);
@@ -1091,7 +1092,12 @@ extern uint16_t timings[16];
 #define DELAY_SWEEP_START     timings[4]
 #endif
 
-#define DSP_START(delay) {ready_time = chVTGetSystemTimeX() + delay; wait_count = config._bandwidth+2;}
+#define DSP_START(delay) do { \
+  uint16_t cnt = config._bandwidth + 2; \
+  ready_time = chVTGetSystemTimeX() + (delay); \
+  dsp_wait_reset = cnt; \
+  wait_count = cnt; \
+} while (0)
 #define DSP_WAIT         while (wait_count) {__WFI();}
 #define RESET_SWEEP      {p_sweep = 0;}
 
@@ -1540,7 +1546,9 @@ update_marker_index(freq_t fstart, freq_t fstop, uint16_t points)
       }
 #else
       float r = ((float)(f - fstart))/(fstop - fstart);
-      idx = r * (points-1);
+      idx = (int)(r * (points-1) + 0.5f);
+      if (idx < 0) idx = 0;
+      else if (idx >= points) idx = points - 1;
 #endif
     }
     set_marker_index(m, idx);
@@ -1921,7 +1929,7 @@ cal_collect(uint16_t type)
   src = calibration_set[type].src;
 
   // Run sweep for collect data (use minimum BANDWIDTH_30, or bigger if set)
-  uint8_t bw = config._bandwidth;  // store current setting
+  uint16_t bw = config._bandwidth;  // store current setting
   if (bw < BANDWIDTH_100)
     config._bandwidth = BANDWIDTH_100;
 
@@ -2309,7 +2317,7 @@ VNA_SHELL_FUNCTION(cmd_edelay)
     else  {
       ch = idx;
       if (argc != 2) goto usage;
-      value = my_atof(argv[0]);
+      value = my_atof(argv[1]);
     }
     set_electrical_delay(ch, value * 1e-12); // input value in seconds
     return;
