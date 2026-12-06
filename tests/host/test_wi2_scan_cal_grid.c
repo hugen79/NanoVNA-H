@@ -14,6 +14,13 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 #pragma GCC diagnostic ignored "-Wundef"
 #include "../../common.c"
+#include "../../nanovna.h"
+static config_t g_wi2_flash_config;
+static uint8_t  g_wi2_flash_area[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
+#undef SAVE_CONFIG_ADDR
+#undef SAVE_PROP_CONFIG_ADDR
+#define SAVE_CONFIG_ADDR      ((uintptr_t)&g_wi2_flash_config)
+#define SAVE_PROP_CONFIG_ADDR ((uintptr_t)g_wi2_flash_area)
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #include "../../data_storage.c"
 #pragma GCC diagnostic pop
@@ -184,8 +191,9 @@ uint32_t si5351_get_harmonic_lvl(uint32_t freq) {
   return 9u;
 }
 
-void flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; }
-void flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
+int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
+int flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
+  memcpy(dst, data, size);
   uintptr_t addr = (uintptr_t)dst;
   if (addr >= SAVE_PROP_CONFIG_ADDR && addr < SAVE_PROP_CONFIG_ADDR + SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE) {
     int slot = (int)((addr - SAVE_PROP_CONFIG_ADDR) / SAVE_PROP_CONFIG_SIZE);
@@ -195,6 +203,7 @@ void flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size
       g_flash_save_calls++;
     }
   }
+  return 0;
 }
 
 void vna_fft(float *data, int len, int dir) { (void)data; (void)len; (void)dir; }

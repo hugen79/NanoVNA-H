@@ -204,10 +204,10 @@ void initI2S(void *buffer, uint16_t count);
 // Properties save area before config
 #define SAVE_PROP_CONFIG_ADDR   (FLASH_START_ADDRESS + FLASH_TOTAL_SIZE - SAVE_FULL_AREA_SIZE)
 
-// Erase settings on page
-void flash_erase_pages(uint32_t page_address, uint32_t size);
-// Write data
-void flash_program_half_word_buffer(uint16_t* dst, uint16_t *data, uint16_t size);
+// Erase settings on page (returns 0 on success, non-zero on flash error)
+int flash_erase_pages(uint32_t page_address, uint32_t size);
+// Write data (returns 0 on success, non-zero on flash error)
+int flash_program_half_word_buffer(uint16_t* dst, uint16_t *data, uint16_t size);
 
 /*
  * gpio.c
