@@ -1057,7 +1057,7 @@ void apply_VNA_mode(uint16_t idx, vna_mode_ops operation) {
 #ifdef __FLIP_DISPLAY__
     case VNA_MODE_FLIP_DISPLAY:
       lcd_set_flip(VNA_MODE(VNA_MODE_FLIP_DISPLAY));
-      draw_all();
+      request_to_redraw(REDRAW_ALL);
     break;
 #endif
   }
@@ -3329,14 +3329,16 @@ static int num_keypad_click(int c, int kp_index) {
     if (kp_index == 0)
       return K_CANCEL;
     if (c >= KP_k && c <= KP_G) {        // Apply k, M, G input (add zeroes and shift . right)
-      uint16_t scale = c - KP_k + 1;
-      scale+= (scale<<1);
-      int i = period_pos(); if (scale + i > NUMINPUT_LEN) scale = NUMINPUT_LEN - i;
-      do {
-        char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
-        kp_buf[i+1] = kp_buf[i];
-        kp_buf[i++] = v;
-      } while (--scale);
+      int scale = (c - KP_k + 1) * 3;
+      int i = period_pos();
+      if (i < NUMINPUT_LEN) {
+        if (scale > NUMINPUT_LEN - i) scale = NUMINPUT_LEN - i;
+        while (scale--) {
+          char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
+          kp_buf[i+1] = kp_buf[i];
+          kp_buf[i++] = v;
+        }
+      }
     } else if (c >= KP_m && c <= KP_p) { // Apply m, u, n, p input (add format at end for atof function)
       const char prefix[] = {'m', 'u', 'n', 'p'};
       kp_buf[kp_index  ] = prefix[c - KP_m];
@@ -3499,13 +3501,16 @@ static void lever_search_marker(int status) {
 //      6791 ->  5000
 //       341 ->   200
 static freq_t step_round(freq_t v) {
-  // decade step
+  // decade step (cap x so x*10 and x*5 cannot overflow uint32_t)
   freq_t nx, x = 1;
-  while((nx = x*10) < v) x = nx;
+  while (x <= 400000000u && (nx = x * 10) < v) x = nx;
   // 1-2-5 step
   if (x * 2 > v) return x;
-  if (x * 5 > v) return x * 2;
-  return x * 5;
+  if (x <= 400000000u) {
+    if (x * 5 > v) return x * 2;
+    return x * 5;
+  }
+  return x * 2;
 }
 
 static void lever_frequency(uint16_t status) {
@@ -3519,12 +3524,21 @@ static void lever_frequency(uint16_t status) {
     else                     {mode = ST_SPAN;  freq = get_sweep_frequency(ST_SPAN);}
   }
   if (mode == ST_SPAN && !var_freq) {
-    if (status & EVT_UP  ) freq = step_round(freq*4 + 1);
-    if (status & EVT_DOWN) freq = step_round(freq   - 1);
+    if (status & EVT_UP  ) freq = (freq >= FREQUENCY_MAX / 4) ? FREQUENCY_MAX : step_round(freq * 4 + 1);
+    if (status & EVT_DOWN) {
+      if (freq == 0) { while (btn_wait_release() != 0); return; }
+      freq = step_round(freq - 1);
+    }
   } else {
     freq_t step = var_freq ? var_freq : step_round(get_sweep_frequency(ST_SPAN) / 4);
-    if (status & EVT_UP  ) freq+= step;
-    if (status & EVT_DOWN) freq-= step;
+    if (status & EVT_UP  ) {
+      if (step > FREQUENCY_MAX || freq > FREQUENCY_MAX - step) { while (btn_wait_release() != 0); return; }
+      freq += step;
+    }
+    if (status & EVT_DOWN) {
+      if (freq < step || freq - step < FREQUENCY_MIN) { while (btn_wait_release() != 0); return; }
+      freq -= step;
+    }
   }
   while (btn_wait_release() != 0);
   if (freq > FREQUENCY_MAX || freq < FREQUENCY_MIN) return;
