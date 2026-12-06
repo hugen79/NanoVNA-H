@@ -123,6 +123,7 @@ static void test_sample_gate(void) {
 #define EVT_UP                  0x04u
 #define EVT_DOWN                0x08u
 #define EVT_REPEAT              0x10u
+#define EVT_TIMEOUT             0x8000u
 
 static uint16_t g_hw_buttons = 0;
 static uint16_t last_button = 0;
@@ -131,9 +132,9 @@ static systime_t last_button_repeat_ticks = 0;
 
 static void advance_ticks(uint32_t dt) { g_now += dt; }
 
-static uint16_t btn_check_sim(void) {
+static uint16_t btn_check_impl(int init_repeat_ticks) {
   systime_t ticks;
-  while (1) {
+  for (int iter = 0; iter < 1000; iter++) {
     ticks = chVTGetSystemTimeX();
     if (ticks - last_button_down_ticks > BUTTON_DEBOUNCE_TICKS)
       break;
@@ -143,7 +144,8 @@ static uint16_t btn_check_sim(void) {
   uint16_t cur_button = g_hw_buttons;
   uint16_t button_set = (last_button ^ cur_button) & cur_button;
   last_button_down_ticks = ticks;
-  last_button_repeat_ticks = ticks;
+  if (init_repeat_ticks)
+    last_button_repeat_ticks = ticks;
   last_button = cur_button;
   if (button_set & BUTTON_PUSH)
     status |= EVT_BUTTON_SINGLE_CLICK;
@@ -154,8 +156,12 @@ static uint16_t btn_check_sim(void) {
   return status;
 }
 
+static uint16_t btn_check_sim(void) {
+  return btn_check_impl(1);
+}
+
 static uint16_t btn_wait_release_sim(void) {
-  while (1) {
+  for (int iter = 0; iter < 1000; iter++) {
     systime_t ticks = chVTGetSystemTimeX();
     systime_t dt = ticks - last_button_down_ticks;
     advance_ticks(MS2ST(10u));
@@ -181,6 +187,7 @@ static uint16_t btn_wait_release_sim(void) {
       return status;
     }
   }
+  return EVT_TIMEOUT;
 }
 
 static void reset_button_state(uint32_t now_ticks) {
@@ -203,10 +210,12 @@ static void hold_and_verify_repeats(uint32_t press_ticks, uint16_t btn, uint16_t
   while (repeats < target_repeats) {
     uint16_t st = btn_wait_release_sim();
     CHECK(st == (expect_evt | EVT_REPEAT));
-    // First repeat must not fire before BUTTON_DOWN_LONG_TICKS has elapsed.
+    // First repeat must fire right after BUTTON_DOWN_LONG_TICKS (within one 10 ms step + margin).
     systime_t elapsed_from_down = (g_now - MS2ST(10u)) - down_at;
     CHECK(elapsed_from_down > BUTTON_DOWN_LONG_TICKS);
-    if (repeats > 0) {
+    if (repeats == 0)
+      CHECK(elapsed_from_down <= BUTTON_DOWN_LONG_TICKS + MS2ST(20u));
+    else {
       systime_t since_prev = g_now - prev_repeat_ticks;
       CHECK(since_prev >= BUTTON_REPEAT_TICKS);
       CHECK(since_prev <= BUTTON_REPEAT_TICKS + MS2ST(20u));
@@ -240,10 +249,12 @@ static void test_button_repeat(void) {
   hold_and_verify_repeats(100000u, BUTTON_UP, EVT_UP, 5);
   hold_and_verify_repeats(last_button_repeat_ticks + 0x80000100u, BUTTON_UP, EVT_UP, 10);
 
-  // 4) Verify stale-zero failure mode if last_button_repeat_ticks were left at 0
-  systime_t stale = 0u;
-  systime_t long_uptime = 0x80000100u + BUTTON_DOWN_LONG_TICKS + MS2ST(10u);
-  CHECK((int32_t)(long_uptime - stale) < 0);
+  // 4) Negative control: without last_button_repeat_ticks = ticks on button-down,
+  // holding at > 5h 58m uptime stalls beyond the 10 s poll bound.
+  reset_button_state(0x80000100u);
+  g_hw_buttons = BUTTON_UP;
+  CHECK(btn_check_impl(0) == EVT_UP);
+  CHECK(btn_wait_release_sim() == EVT_TIMEOUT);
 
   puts("PASS: button repeat wrap-safe across wrap and >5.96h uptime / stale-timestamp intervals");
 }
