@@ -176,12 +176,14 @@ uint32_t rtc_get_tr_bin(void) { return 0; }
 uint32_t rtc_get_dr_bin(void) { return 0; }
 void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
 
-void flash_erase_pages(uint32_t addr, uint32_t sz) {
+int flash_erase_pages(uint32_t addr, uint32_t sz) {
   (void)addr;
   (void)sz;
+  return 0;
 }
-void flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
+int flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
   memcpy(dst, data, size);
+  return 0;
 }
 
 void vna_fft(float *d, int l, int dir) { (void)d; (void)l; (void)dir; }

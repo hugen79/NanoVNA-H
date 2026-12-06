@@ -1426,7 +1426,7 @@ const properties_t *get_properties(uint32_t id);
 int config_save(void);
 int config_recall(void);
 
-void clear_all_config_prop_data(void);
+int clear_all_config_prop_data(void);
 
 /*
  * ui.c

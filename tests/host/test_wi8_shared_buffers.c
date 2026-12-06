@@ -320,8 +320,8 @@ void rtc_set_cal(float ppm) { (void)ppm; }
 uint32_t rtc_get_tr_bin(void) { return 0; }
 uint32_t rtc_get_dr_bin(void) { return 0; }
 void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
-void flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; }
-void flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { memcpy(d, s, sz); }
+int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
+int flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { memcpy(d, s, sz); return 0; }
 void vna_fft(float *d, int l, int dir) { (void)d; (void)l; (void)dir; }
 void vna_sincosf(float angle, float *s, float *c) {
   float rad = angle * 6.283185307179586f;

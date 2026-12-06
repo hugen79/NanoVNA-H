@@ -220,9 +220,10 @@ uint32_t si5351_get_harmonic_lvl(uint32_t freq) { (void)freq; return 0; }
 void rtc_init(void) {}
 void rtc_set_cal(float ppm) { (void)ppm; }
 void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
-void flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; }
-void flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
+int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
+int flash_program_half_word_buffer(uint16_t *dst, uint16_t *data, uint16_t size) {
   (void)dst; (void)data; (void)size;
+  return 0;
 }
 
 void vna_sincosf(float angle, float *s, float *c) {

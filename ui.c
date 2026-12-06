@@ -829,7 +829,10 @@ static UI_FUNCTION_CALLBACK(menu_config_cb) {
       ui_show_version();
       break;
   case MENU_CONFIG_SAVE:
-      config_save();
+      if (config_save() != 0) {
+        ui_message_box("Error", "Save failed", 2000);
+        break;
+      }
       menu_move_back(true);
       return;
   case MENU_CONFIG_RESET:
@@ -865,6 +868,9 @@ static UI_FUNCTION_ADV_CALLBACK(menu_save_acb) {
   }
   if (caldata_save(data) == 0) {
     menu_move_back(true);
+    request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
+  } else {
+    ui_message_box("Error", "Save failed", 2000);
     request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
   }
 }

@@ -755,8 +755,8 @@ VNA_SHELL_FUNCTION(cmd_saveconfig)
 {
   (void)argc;
   (void)argv;
-  config_save();
-  shell_printf("Config saved" VNA_SHELL_NEWLINE_STR);
+  shell_printf(config_save() == 0 ? "Config saved" VNA_SHELL_NEWLINE_STR
+                                  : "Save failed" VNA_SHELL_NEWLINE_STR);
 }
 
 VNA_SHELL_FUNCTION(cmd_clearconfig)
@@ -771,7 +771,10 @@ VNA_SHELL_FUNCTION(cmd_clearconfig)
     return;
   }
 
-  clear_all_config_prop_data();
+  if (clear_all_config_prop_data() != 0) {
+    shell_printf("Clear failed" VNA_SHELL_NEWLINE_STR);
+    return;
+  }
   shell_printf("Config and all cal data cleared." VNA_SHELL_NEWLINE_STR \
                "Do reset manually to take effect. Then do touch cal and save." VNA_SHELL_NEWLINE_STR);
 }
@@ -2168,7 +2171,8 @@ VNA_SHELL_FUNCTION(cmd_save)
 {
   uint32_t id;
   if (argc == 1 && (id = my_atoui(argv[0])) < SAVEAREA_MAX) {
-    caldata_save(id);
+    if (caldata_save(id) != 0)
+      shell_printf("Save failed" VNA_SHELL_NEWLINE_STR);
     request_to_redraw(REDRAW_CAL_STATUS);
     return;
   }
