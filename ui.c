@@ -270,6 +270,7 @@ static uint16_t btn_check(void) {
   // Detect only changed and pressed buttons
   uint16_t button_set = (last_button ^ cur_button) & cur_button;
   last_button_down_ticks = ticks;
+  last_button_repeat_ticks = ticks;
   last_button = cur_button;
 
   if (button_set & BUTTON_PUSH)
@@ -306,7 +307,7 @@ static uint16_t btn_wait_release(void) {
     }
 
     if (dt > BUTTON_DOWN_LONG_TICKS &&
-        ticks > last_button_repeat_ticks) {
+        (int32_t)(ticks - last_button_repeat_ticks) > 0) {
       uint16_t status = 0;
       if (cur_button & BUTTON_DOWN)
         status |= EVT_DOWN | EVT_REPEAT;
