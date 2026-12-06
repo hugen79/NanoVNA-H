@@ -1057,7 +1057,7 @@ void apply_VNA_mode(uint16_t idx, vna_mode_ops operation) {
 #ifdef __FLIP_DISPLAY__
     case VNA_MODE_FLIP_DISPLAY:
       lcd_set_flip(VNA_MODE(VNA_MODE_FLIP_DISPLAY));
-      request_to_redraw(REDRAW_ALL);
+      draw_all();
     break;
 #endif
   }

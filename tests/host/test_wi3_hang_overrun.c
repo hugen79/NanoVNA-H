@@ -572,12 +572,13 @@ static void test_syn08_config_and_flip(void) {
   CHECK(g_lcd_flip_calls == 0);
   CHECK(g_draw_all_calls == 0);
 
-  // When sweep thread runs shell_function, apply_VNA_mode flips LCD and queues REDRAW_ALL without draw_all()
+  // When sweep thread runs shell_function, apply_VNA_mode flips LCD, queues REDRAW_ALL, and calls draw_all() directly
+  // so menu_draw(-1) after menu_invoke does not get wiped by a deferred Thread1 REDRAW_CLRSCR.
   shell_function(shell_nargs - 1, &shell_args[1]);
   shell_function = NULL;
   CHECK(g_lcd_flip_calls == 1);
   CHECK(g_lcd_last_flip == true);
-  CHECK(g_draw_all_calls == 0);
+  CHECK(g_draw_all_calls == 1);
   CHECK((g_redraw_mask_acc & REDRAW_ALL) == REDRAW_ALL);
 
   // Negative control: verify CMD_RUN_IN_UI during SWEEP_UI_MODE strips CMD_WAIT_MUTEX
@@ -595,7 +596,7 @@ static void test_syn08_config_and_flip(void) {
   VNAShell_executeLine(sweep_line);
   CHECK(g_enqueue_calls == prev_enqueue);
 
-  printf("PASS: SYN-08 config drops CMD_RUN_IN_UI and apply_VNA_mode queues REDRAW_ALL\n");
+  printf("PASS: SYN-08 config drops CMD_RUN_IN_UI and apply_VNA_mode redraws on sweep thread\n");
 }
 
 // -------- Test 4: SYN-09 kernel lock pairing on all 3 sites --------
@@ -613,6 +614,7 @@ static void test_syn09_kernel_locks(void) {
     CHECK(g_lock_violations == 0);
     CHECK(g_usb_state_calls == 1);
     CHECK(g_qreset_calls == 2);
+    CHECK(g_reschedule_calls == 1);
     CHECK((mode ? g_sdu_disc_calls : g_sdu_cfg_calls) == 1);
   }
   reset_host_state();
@@ -621,6 +623,7 @@ static void test_syn09_kernel_locks(void) {
   CHECK(g_sys_lock_depth == 0);
   CHECK(g_lock_violations == 0);
   CHECK(g_qreset_calls == 2);
+  CHECK(g_reschedule_calls == 1);
   CHECK(g_sdu_disc_calls == 0 && g_sdu_cfg_calls == 0);
 
   // Site 2: VNAShell_executeLine waiting on sweep thread mutex
