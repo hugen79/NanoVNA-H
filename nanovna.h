@@ -189,11 +189,13 @@
 #else
 #define FREQUENCY_THRESHOLD      290000110U
 #endif
-// PROVISIONAL (NANOVNAH-16, open to owner override): keep PLLB in VCO range (>= 800 MHz
-// for 4*T and <= 1360 MHz for 4*T) and preserve monotone threshold ordering across
-// band_strategy_H4_SI5351, band_strategy_36H_MS5351, and band_strategy_37H_SJWCH5351.
-#define HARMONIC_THRESHOLD_MIN   200000000U
-#define HARMONIC_THRESHOLD_MAX   340000000U
+// PROVISIONAL (NANOVNAH-16, open to owner override):
+// Lower bound (>= 257,142,858 Hz -> 260 MHz) preserves monotone reachability of
+// all rows in H4_SI5351 (7*T > 1800 MHz, 5*T > 1200 MHz, 3*T > 600 MHz) and
+// 36H/37H up to 2 GHz. Upper bound caps PLLB at the shipped proven default
+// (4*T <= 1200 MHz) while bracketing both shipped defaults (290M110, 300M110).
+#define HARMONIC_THRESHOLD_MIN   260000000U
+#define HARMONIC_THRESHOLD_MAX   300000110U
 
 // XTAL frequency on si5351
 #define XTALFREQ                 26000000U

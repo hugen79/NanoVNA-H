@@ -345,6 +345,20 @@ static void test_syn18_fixed_mult_rewrites(void) {
   CHECK(g_si_reg_writes[SI5351_REG_17_CLK1_CONTROL] > 0);
   CHECK((g_si_regs[SI5351_REG_16_CLK0_CONTROL] & 0x03u) == SI5351_CLK_DRIVE_STRENGTH_8MA);
   CHECK((g_si_regs[SI5351_REG_17_CLK1_CONTROL] & 0x03u) == SI5351_CLK_DRIVE_STRENGTH_8MA);
+
+  // E: Reviewer SYN-18 mode-switch case (n04): Mode 2 (37H), fixed 2MA drive,
+  // 20 kHz (band 1, FIXED_PLL, pll_n=6, pow=6MA) -> 500 MHz (band 4, FIXED_MULT, div=6, pow=6MA).
+  // Equal div and equal pow means ONLY mode != SI5351_FIXED_MULT triggers MS1 + CLK1->PLLB.
+  si5351_set_band_mode(2);
+  si5351_set_frequency(20000u, SI5351_CLK_DRIVE_STRENGTH_2MA);
+  CHECK(current_band == 1 && band_s[current_band].mode == SI5351_FIXED_PLL && band_s[current_band].div == 6);
+  CHECK((g_si_regs[SI5351_REG_17_CLK1_CONTROL] & SI5351_CLK_PLL_SELECT_B) == 0);
+  reset_si5351_capture();
+  si5351_set_frequency(500000000u, SI5351_CLK_DRIVE_STRENGTH_2MA);
+  CHECK(current_band == 4 && band_s[current_band].mode == SI5351_FIXED_MULT && band_s[current_band].div == 6);
+  CHECK(g_si_reg_writes[SI5351_REG_50_MULTISYNTH1] > 0);
+  CHECK(g_si_reg_writes[SI5351_REG_17_CLK1_CONTROL] > 0);
+  CHECK(g_si_regs[SI5351_REG_17_CLK1_CONTROL] == 0x6cu);
 }
 
 static void test_syn19_band_bounds(void) {
@@ -389,12 +403,12 @@ static void test_syn19_threshold_clamping(void) {
   } cases[] = {
     { "0",          HARMONIC_THRESHOLD_MIN },
     { "1",          HARMONIC_THRESHOLD_MIN },
-    { "199999999",  HARMONIC_THRESHOLD_MIN },
-    { "200000000",  HARMONIC_THRESHOLD_MIN },
+    { "259999999",  HARMONIC_THRESHOLD_MIN },
+    { "260000000",  HARMONIC_THRESHOLD_MIN },
     { "290000110",  290000110u },
-    { "300000110",  300000110u },
+    { "300000110",  HARMONIC_THRESHOLD_MAX },
+    { "300000111",  HARMONIC_THRESHOLD_MAX },
     { "340000000",  HARMONIC_THRESHOLD_MAX },
-    { "340000001",  HARMONIC_THRESHOLD_MAX },
     { "4000000000", HARMONIC_THRESHOLD_MAX },
   };
   for (size_t i = 0; i < ARRAY_COUNT(cases); i++) {
@@ -477,9 +491,25 @@ static void test_syn19_sweep_frequency_clamps(void) {
 static void test_syn19_sweep_points_clamps_and_guards(void) {
   reset_host_state();
 
-  // 1) caldata_recall() + load_settings() point-count clamping
+  // 1a) caldata_recall() rejects out-of-range _sweep_points (-1) and preserves SRAM state
+  const uint16_t invalid_pts[] = { 0u, 1u, 20u, 102u, 255u, 511u };
+  for (size_t i = 0; i < ARRAY_COUNT(invalid_pts); i++) {
+    current_props._sweep_points = invalid_pts[i];
+    caldata_save(0);
+    checksum_ok = 0;
+    current_props._sweep_points = 51u;
+    frequency0 = 12345678u;
+    frequency1 = 87654321u;
+    CHECK(caldata_recall(0) == -1);
+    CHECK(sweep_points == 51u);
+    CHECK(frequency0 == 12345678u && frequency1 == 87654321u);
+  }
+
+  // 1b) Valid caldata slot + load_settings() backup point-count clamping
   config._vna_mode |= (1u << VNA_MODE_BACKUP);
   config_save();
+  current_props._sweep_points = 51u;
+  caldata_save(0);
 
   const uint16_t bk_cases[][2] = {
     { 0u,   SWEEP_POINTS_MIN },
@@ -491,12 +521,6 @@ static void test_syn19_sweep_points_clamps_and_guards(void) {
     { 511u, SWEEP_POINTS_MAX },
   };
   for (size_t i = 0; i < ARRAY_COUNT(bk_cases); i++) {
-    current_props._sweep_points = bk_cases[i][0];
-    caldata_save(0);
-    checksum_ok = 0;
-    CHECK(caldata_recall(0) == 0);
-    CHECK(sweep_points == bk_cases[i][1]);
-
     backup_0 bk = { .points = bk_cases[i][0], .id = 0, .bw = 1 };
     set_backup_data32(0, bk.v);
     set_backup_data32(1, 50000u);
@@ -507,25 +531,30 @@ static void test_syn19_sweep_points_clamps_and_guards(void) {
     CHECK(sweep_points == bk_cases[i][1]);
   }
 
-  // 2) load_snp() with < SWEEP_POINTS_MIN points clamps count and zeroes tail
+  // 2) load_snp() rejects < SWEEP_POINTS_MIN without altering sweep/props state
   reset_host_state();
-  for (int i = 0; i < SWEEP_POINTS_MAX; i++) {
-    measured[0][i][0] = 99.0f; measured[0][i][1] = -99.0f;
-    measured[1][i][0] = 88.0f; measured[1][i][1] = -88.0f;
-  }
+  sweep_points = 51u;
+  frequency0 = 50000000u;
+  frequency1 = 150000000u;
+  sweep_mode = SWEEP_ENABLE;
+  measured[0][0][0] = 0.75f; measured[0][0][1] = -0.125f;
+  measured[0][1][0] = 99.0f; measured[0][1][1] = -99.0f;
   set_mock_snp("# Hz S RI R 50\r\n10000000 0.25 -0.5\r\n");
   FIL f; FILINFO fno;
   memset(&f, 0, sizeof(f));
   memset(&fno, 0, sizeof(fno));
   const char *err = load_snp(&f, &fno, FMT_S1P_FILE);
-  CHECK(err == NULL);
-  CHECK(sweep_points == SWEEP_POINTS_MIN);
+  CHECK(err != NULL);
+  CHECK(sweep_points == 51u);
+  CHECK(frequency0 == 50000000u && frequency1 == 150000000u);
+  CHECK((sweep_mode & SWEEP_ENABLE) != 0);
   CHECK(fabsf(measured[0][0][0] - 0.25f) < 1e-6f);
-  CHECK(fabsf(measured[0][0][1] + 0.5f) < 1e-6f);
-  for (int i = 1; i < SWEEP_POINTS_MIN; i++) {
-    CHECK(measured[0][i][0] == 0.0f && measured[0][i][1] == 0.0f);
-    CHECK(measured[1][i][0] == 0.0f && measured[1][i][1] == 0.0f);
-  }
+  CHECK(fabsf(measured[0][1][0] - 99.0f) < 1e-6f);
+
+  // Also reject 0-point file cleanly
+  set_mock_snp("# Hz S RI R 50\r\n");
+  CHECK(load_snp(&f, &fno, FMT_S1P_FILE) != NULL);
+  CHECK(sweep_points == 51u);
 }
 
 static void test_syn19_divzero_guards(void) {

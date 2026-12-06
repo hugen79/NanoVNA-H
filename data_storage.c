@@ -106,15 +106,16 @@ int caldata_recall(uint32_t id) {
   }
   // point to saved area on the flash memory
   const properties_t *src = get_properties(id);
-  if (src == NULL){
-//  load_default_properties();
+  if (src == NULL) {
+    lastsaveid = NO_SAVE_SLOT;
     return 1;
   }
+  if (src->_sweep_points < SWEEP_POINTS_MIN || src->_sweep_points > SWEEP_POINTS_MAX)
+    return -1;
   // active configuration points to save data on flash memory
   lastsaveid = id;
   // duplicated saved data onto sram to be able to modify marker/trace
   memcpy(&current_props, src, sizeof(properties_t));
-  current_props._sweep_points = clamp_sweep_points(current_props._sweep_points);
   sweep_mode &= ~SWEEP_SCAN_GRID;
   return 0;
 }

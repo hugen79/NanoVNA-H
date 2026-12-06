@@ -397,9 +397,12 @@ void si5351_update_band_config(int idx, uint32_t pidx, uint32_t v){
   }
 }
 #else
-static const band_strategy_t *band_s;
+static const struct band_mode_entry {
+  const band_strategy_t *table;
+  uint8_t count;
+} *active_band;
+#define band_s (active_band->table)
 #endif
-static uint8_t band_count = 0;
 
 /*
  * Frequency generation divide on band
@@ -485,38 +488,35 @@ CONST_BAND band_strategy_t band_strategy_37H_SJWCH5351[] = {
 		  {           11, SI5351_FIXED_MULT,{ 4},11,13, SI5351_CLK_DRIVE_STRENGTH_8MA, SI5351_CLK_DRIVE_STRENGTH_8MA, 55, 55, 11*12*4}  // 9
 		};
 
-void si5351_set_band_mode(uint16_t t) {
-  static const struct {
-    const band_strategy_t *table;
-    uint8_t count;
-  } bs[] = {
+static const struct band_mode_entry band_modes[] = {
 /*
 #if defined(NANOVNA_F303)
 */
-    { band_strategy_H4_SI5351,     ARRAY_COUNT(band_strategy_H4_SI5351) },
-    { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
-    { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
-	/*
+  { band_strategy_H4_SI5351,     ARRAY_COUNT(band_strategy_H4_SI5351) },
+  { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+  { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
+/*
 #else
-    { band_strategy_33H_SI5351,    ARRAY_COUNT(band_strategy_33H_SI5351) },
-    { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
-    { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
+  { band_strategy_33H_SI5351,    ARRAY_COUNT(band_strategy_33H_SI5351) },
+  { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+  { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
 #endif
 */
-  };
-  if (t >= ARRAY_COUNT(bs))
+};
+
+void si5351_set_band_mode(uint16_t t) {
+  if (t >= ARRAY_COUNT(band_modes))
     t = 0;
-  band_s = bs[t].table;
-  band_count = bs[t].count;
+  active_band = &band_modes[t];
   si5351_reset_cache();
 }
 
 uint32_t
 si5351_get_harmonic_lvl(uint32_t freq){
   uint16_t i;
-  if (!band_s || band_count <= 1)
+  if (!active_band || active_band->count <= 1)
     return 0;
-  uint16_t last = band_count - 1;
+  uint16_t last = active_band->count - 1;
   for (i = 0; i < last; i++){
     uint64_t f = band_s[i].freq;
     if (f < 20)
