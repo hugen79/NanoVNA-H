@@ -2,8 +2,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 CC_BIN="${CC:-cc}"
-CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -Wundef)
+CFLAGS=(-std=c11 -O2 -Wall -Wextra -Werror -Wundef -I"$SCRIPT_DIR/stubs" -I"$REPO_ROOT" -I"$REPO_ROOT/NANOVNA_STM32_F072")
 
 TMP_DIR="$(mktemp -d)"
 cleanup() {

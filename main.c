@@ -121,6 +121,7 @@ static void transform_domain(uint16_t ch_mask);
 extern void lcd_setBrightness(uint16_t b);
 
 uint8_t sweep_mode = SWEEP_ENABLE;
+static uint16_t pre_scan_sweep_points = POINTS_COUNT_DEFAULT;
 // current sweep point (used for continue sweep if user break)
 static uint16_t p_sweep = 0;
 // Sweep measured data
@@ -283,9 +284,21 @@ pause_sweep(void)
   sweep_mode &= ~SWEEP_ENABLE;
 }
 
+bool
+restore_sweep_grid(void)
+{
+  if (!(sweep_mode & SWEEP_SCAN_GRID))
+    return false;
+  sweep_points = pre_scan_sweep_points;
+  sweep_mode &= ~SWEEP_SCAN_GRID;
+  update_frequencies();
+  return true;
+}
+
 static inline void
 resume_sweep(void)
 {
+  restore_sweep_grid();
   sweep_mode |= SWEEP_ENABLE;
 }
 
@@ -293,6 +306,8 @@ void
 toggle_sweep(void)
 {
   sweep_mode ^= SWEEP_ENABLE;
+  if (sweep_mode & SWEEP_ENABLE)
+    restore_sweep_grid();
 }
 
 //
@@ -510,7 +525,8 @@ VNA_SHELL_FUNCTION(cmd_resume)
   (void)argv;
 
   // restore frequencies array and cal
-  update_frequencies();
+  if (!restore_sweep_grid())
+    update_frequencies();
   resume_sweep();
 }
 
@@ -1141,7 +1157,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
   if (p_sweep>=sweep_points || break_on_operation == false) RESET_SWEEP;
   if (break_on_operation && mask == 0)
     return false;
-  float data[4];
+  float data[4] = {0};
   float c_data[CAL_TYPE_COUNT][2];
   // Blink LED while scanning
   palClearPad(GPIOC, GPIOC_LED);
@@ -1212,7 +1228,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
     if (operation_requested && break_on_operation) break;
     st_delay = 0;
     // Display SPI made noise on measurement (can see in CW mode), use reduced update
-    if (config._bandwidth >= BANDWIDTH_100){
+    if (config._bandwidth >= BANDWIDTH_100 && sweep_points > 1){
       int current_bar =  (p_sweep * WIDTH)/(sweep_points-1);
       if (current_bar - bar_start > 0){
         lcd_fill(OFFSETX+CELLOFFSETX + bar_start, OFFSETY, current_bar - bar_start, 1);
@@ -1307,6 +1323,7 @@ result:
 }
 
 void set_sweep_points(uint16_t points) {
+  restore_sweep_grid();
   if (points > SWEEP_POINTS_MAX) points = SWEEP_POINTS_MAX;
   if (points < SWEEP_POINTS_MIN) points = SWEEP_POINTS_MIN;
   if (points == sweep_points)
@@ -1324,14 +1341,19 @@ static void
 set_frequencies(freq_t start, freq_t stop, uint16_t points)
 {
   uint32_t i;
-  freq_t step = (points - 1);
-  freq_t span = stop - start;
-  freq_t delta = span / step;
-  freq_t error = span % step;
-  freq_t f = start, df = step>>1;
-  for (i = 0; i <= step; i++, f+=delta) {
-    frequencies[i] = f;
-    if ((df+=error) >= step) {f++; df-= step;}
+  if (points <= 1) {
+    frequencies[0] = start;
+    i = 1;
+  } else {
+    freq_t step = (points - 1);
+    freq_t span = stop - start;
+    freq_t delta = span / step;
+    freq_t error = span % step;
+    freq_t f = start, df = step>>1;
+    for (i = 0; i <= step; i++, f+=delta) {
+      frequencies[i] = f;
+      if ((df+=error) >= step) {f++; df-= step;}
+    }
   }
   // disable at out of sweep range
   for (; i < SWEEP_POINTS_MAX; i++)
@@ -1351,8 +1373,14 @@ static uint16_t _f_points;
 static void
 set_frequencies(freq_t start, freq_t stop, uint16_t points)
 {
+  _f_start = start;
+  if (points <= 1) {
+    _f_points = 1;
+    _f_delta  = 0;
+    _f_error  = 0;
+    return;
+  }
   freq_t span = stop - start;
-  _f_start  = start;
   _f_points = (points - 1);
   _f_delta  = span / _f_points;
   _f_error  = span % _f_points;
@@ -1394,7 +1422,6 @@ VNA_SHELL_FUNCTION(cmd_scan)
       shell_printf("sweep points exceeds range " define_to_STR(SWEEP_POINTS_MAX) VNA_SHELL_NEWLINE_STR);
       return;
     }
-    sweep_points = points;
   }
   uint16_t mask = 0;
   uint16_t sweep_ch = SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE;
@@ -1414,13 +1441,20 @@ VNA_SHELL_FUNCTION(cmd_scan)
 #endif
 
   if ((cal_status & CALSTAT_APPLY) && !(mask&SCAN_MASK_NO_CALIBRATION)) sweep_ch|= SWEEP_APPLY_CALIBRATION;
+  if ((sweep_ch & (SWEEP_APPLY_CALIBRATION | SWEEP_CH1_MEASURE)) == (SWEEP_APPLY_CALIBRATION | SWEEP_CH1_MEASURE) &&
+      (cal_status & CALSTAT_ENHANCED_RESPONSE))
+    sweep_ch|= SWEEP_CH0_MEASURE;
   if (electrical_delayS11          && !(mask&SCAN_MASK_NO_EDELAY     )) sweep_ch|= SWEEP_APPLY_EDELAY_S11;
   if (electrical_delayS21          && !(mask&SCAN_MASK_NO_EDELAY     )) sweep_ch|= SWEEP_APPLY_EDELAY_S21;
   if (s21_offset                   && !(mask&SCAN_MASK_NO_S21OFFS    )) sweep_ch|= SWEEP_APPLY_S21_OFFSET;
 
-  if (needInterpolate(start, stop, sweep_points))
+  if (needInterpolate(start, stop, points))
     sweep_ch|= SWEEP_USE_INTERPOLATION;
 
+  if (!(sweep_mode & SWEEP_SCAN_GRID)) {
+    pre_scan_sweep_points = sweep_points;
+    sweep_mode |= SWEEP_SCAN_GRID;
+  }
   sweep_points = points;
   set_frequencies(start, stop, points);
   if (sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE))
@@ -1533,6 +1567,7 @@ update_frequencies(void)
 void
 set_sweep_frequency(uint16_t type, freq_t freq)
 {
+  restore_sweep_grid();
   // Check frequency for out of bounds (minimum SPAN can be any value)
   if (type < ST_SPAN && freq < FREQUENCY_MIN)
     freq = FREQUENCY_MIN;
@@ -1594,6 +1629,7 @@ set_sweep_frequency(uint16_t type, freq_t freq)
 }
 
 void reset_sweep_frequency(void){
+  sweep_mode &= ~SWEEP_SCAN_GRID;
   frequency0 = cal_frequency0;
   frequency1 = cal_frequency1;
   sweep_points = cal_sweep_points;
@@ -1644,7 +1680,7 @@ static void
 eterm_set(int term, float re, float im)
 {
   int i;
-  for (i = 0; i < sweep_points; i++) {
+  for (i = 0; i < cal_sweep_points; i++) {
     cal_data[term][i][0] = re;
     cal_data[term][i][1] = im;
   }
@@ -1660,7 +1696,7 @@ static void
 eterm_calc_es(void)
 {
   int i;
-  for (i = 0; i < sweep_points; i++) {
+  for (i = 0; i < cal_sweep_points; i++) {
     // z=1/(jwc*z0) = 1/(2*pi*f*c*z0)  Note: normalized with Z0
     // s11ao = (z-1)/(z+1) = (1-1/z)/(1+1/z) = (1-jwcz0)/(1+jwcz0)
     // prepare 1/s11ao for effeiciency
@@ -1699,7 +1735,7 @@ static void
 eterm_calc_er(int sign)
 {
   int i;
-  for (i = 0; i < sweep_points; i++) {
+  for (i = 0; i < cal_sweep_points; i++) {
     // Er = sign*(1-sign*Es)S11ms'
     float s11sr = cal_data[CAL_SHORT][i][0] - cal_data[ETERM_ED][i][0];
     float s11si = cal_data[CAL_SHORT][i][1] - cal_data[ETERM_ED][i][1];
@@ -1728,7 +1764,7 @@ static void
 eterm_calc_et(void)
 {
   int i;
-  for (i = 0; i < sweep_points; i++) {
+  for (i = 0; i < cal_sweep_points; i++) {
     // Et = 1/(S21mt - Ex)
     float etr = cal_data[CAL_THRU][i][0] - cal_data[CAL_ISOLN][i][0];
     float eti = cal_data[CAL_THRU][i][1] - cal_data[CAL_ISOLN][i][1];
@@ -1864,6 +1900,8 @@ cal_collect(uint16_t type)
   };
   if (type >= ARRAY_COUNT(calibration_set)) return;
 
+  restore_sweep_grid();
+
   // reset old calibration if frequency range/points not some
   if (needInterpolate(frequency0, frequency1, sweep_points)){
     cal_status = 0;
@@ -1898,14 +1936,14 @@ cal_collect(uint16_t type)
   int count = 1, i, j;
   for (i = 1; i < count; i ++){
     sweep(false, (src == 0) ? SWEEP_CH0_MEASURE : SWEEP_CH1_MEASURE);
-    for (j = 0; j < sweep_points; j++){
+    for (j = 0; j < cal_sweep_points; j++){
       cal_data[dst][j][0]+=measured[src][j][0];
       cal_data[dst][j][1]+=measured[src][j][1];
     }
   }
   if (i != 1){
     float k = 1.0f / i;
-    for (j = 0; j < sweep_points; j++){
+    for (j = 0; j < cal_sweep_points; j++){
       cal_data[dst][j][0]*= k;
       cal_data[dst][j][1]*= k;
     }
@@ -1952,6 +1990,10 @@ cal_done(void)
     eterm_set(ETERM_ES, 0.0, 0.0);
 
   cal_status|= CALSTAT_APPLY;
+  if (needInterpolate(frequency0, frequency1, sweep_points))
+    cal_status|= CALSTAT_INTERPOLATED;
+  else
+    cal_status&= ~CALSTAT_INTERPOLATED;
   lastsaveid = NO_SAVE_SLOT;
   request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
 }
@@ -1992,8 +2034,8 @@ static void cal_interpolate(int idx, freq_t f, float data[CAL_TYPE_COUNT][2]){
     }
     // f in next harmonic, need extrapolate from next 2 points
     else {
-      if (idx >= src_points) goto copy_point; // point limit
       idx++;
+      if (idx >= src_points) goto copy_point; // point limit
       k-= 1.0f;
     }
   }
@@ -3436,6 +3478,7 @@ int main(void)
   }
 }
 
+#if defined(__arm__)
 /* The prototype shows it is a naked function - in effect this is just an
 assembly function. */
 void HardFault_Handler(void);
@@ -3497,6 +3540,7 @@ void hard_fault_handler_c(uint32_t *sp)
   while (true) {
   }
 }
+#endif
 // For new compilers
 //void _exit(int x){(void)x;}
 //void _kill(void){}

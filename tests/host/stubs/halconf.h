@@ -1,0 +1,13 @@
+#ifndef HOST_STUB_HALCONF_H
+#define HOST_STUB_HALCONF_H
+
+#define HAL_USE_PAL FALSE
+#define HAL_USE_EXT FALSE
+#define HAL_USE_GPT FALSE
+#define HAL_USE_RTC TRUE
+#define HAL_USE_SERIAL_USB TRUE
+#define HAL_USE_USB TRUE
+
+#define STM32_I2C1_CLOCK 48
+
+#endif

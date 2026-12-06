@@ -69,6 +69,8 @@ int caldata_save(uint32_t id) {
   if (id >= SAVEAREA_MAX)
     return -1;
 
+  restore_sweep_grid();
+
   // Apply magic word and calculate checksum
   current_props.magic = PROPERTIES_MAGIC;
   current_props.checksum = checksum(&current_props, sizeof current_props - sizeof current_props.checksum);
@@ -97,8 +99,10 @@ const properties_t * get_properties(uint32_t id) {
 
 int caldata_recall(uint32_t id) {
   lastsaveid = NO_SAVE_SLOT;
-  if (id == NO_SAVE_SLOT)
+  if (id == NO_SAVE_SLOT) {
+    sweep_mode &= ~SWEEP_SCAN_GRID;
     return 0;
+  }
   // point to saved area on the flash memory
   const properties_t *src = get_properties(id);
   if (src == NULL){
@@ -109,6 +113,7 @@ int caldata_recall(uint32_t id) {
   lastsaveid = id;
   // duplicated saved data onto sram to be able to modify marker/trace
   memcpy(&current_props, src, sizeof(properties_t));
+  sweep_mode &= ~SWEEP_SCAN_GRID;
   return 0;
 }
 

@@ -1507,6 +1507,7 @@ static FILE_LOAD_CALLBACK(load_snp) {
   }
   if (count != 0) { // Points count not zero, so apply data to traces
     pause_sweep();
+    sweep_mode &= ~SWEEP_SCAN_GRID;
     current_props._electrical_delay[0] = 0.0f; // Reset delays
     current_props._electrical_delay[1] = 0.0f; // Reset delays
     current_props._sweep_points = count;
@@ -1742,6 +1743,7 @@ static FILE_LOAD_CALLBACK(load_tiff) {
 //=====================================================================================================
 static FILE_SAVE_CALLBACK(save_cal) {
   (void)format;
+  restore_sweep_grid();
   UINT size;
   const char *src = (char*)&current_props;
   const uint32_t total = sizeof(current_props);
