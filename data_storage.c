@@ -31,8 +31,8 @@ uint16_t lastsaveid = 0;
 // properties CRC check cache (max 8 slots)
 static uint8_t checksum_ok = 0;
 
-static uint32_t calibration_slot_area(int id) {
-  return SAVE_PROP_CONFIG_ADDR + id * SAVE_PROP_CONFIG_SIZE;
+static uintptr_t calibration_slot_area(int id) {
+  return (uintptr_t)SAVE_PROP_CONFIG_ADDR + (uintptr_t)id * SAVE_PROP_CONFIG_SIZE;
 }
 
 static uint32_t checksum(const void *start, size_t len) {
@@ -62,6 +62,7 @@ int config_recall(void) {
     return -1;
   // duplicated saved data onto sram to be able to modify marker/trace
   memcpy(&config, src, sizeof(config_t));
+  config._harmonic_freq_threshold = clamp_harmonic_threshold(config._harmonic_freq_threshold);
   return 0;
 }
 
@@ -113,6 +114,7 @@ int caldata_recall(uint32_t id) {
   lastsaveid = id;
   // duplicated saved data onto sram to be able to modify marker/trace
   memcpy(&current_props, src, sizeof(properties_t));
+  current_props._sweep_points = clamp_sweep_points(current_props._sweep_points);
   sweep_mode &= ~SWEEP_SCAN_GRID;
   return 0;
 }

@@ -40,6 +40,7 @@ static uint8_t  clk_cache[3] = {0, 0, 0};
 static void si5351_reset_cache(void){
   current_band = 0;
   current_freq = 0;
+  clk_cache[0] = clk_cache[1] = clk_cache[2] = 0;
 }
 
 #ifdef ENABLE_SI5351_TIMINGS
@@ -398,6 +399,7 @@ void si5351_update_band_config(int idx, uint32_t pidx, uint32_t v){
 #else
 static const band_strategy_t *band_s;
 #endif
+static uint8_t band_count = 0;
 
 /*
  * Frequency generation divide on band
@@ -484,29 +486,45 @@ CONST_BAND band_strategy_t band_strategy_37H_SJWCH5351[] = {
 		};
 
 void si5351_set_band_mode(uint16_t t) {
-  static const band_strategy_t *bs[] = {
+  static const struct {
+    const band_strategy_t *table;
+    uint8_t count;
+  } bs[] = {
 /*
 #if defined(NANOVNA_F303)
 */
-    band_strategy_H4_SI5351,  band_strategy_36H_MS5351, band_strategy_37H_SJWCH5351
+    { band_strategy_H4_SI5351,     ARRAY_COUNT(band_strategy_H4_SI5351) },
+    { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+    { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
 	/*
 #else
-    band_strategy_33H_SI5351, band_strategy_36H_MS5351, band_strategy_37H_SJWCH5351
+    { band_strategy_33H_SI5351,    ARRAY_COUNT(band_strategy_33H_SI5351) },
+    { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+    { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
 #endif
 */
   };
-  band_s = bs[t];
+  if (t >= ARRAY_COUNT(bs))
+    t = 0;
+  band_s = bs[t].table;
+  band_count = bs[t].count;
+  si5351_reset_cache();
 }
 
 uint32_t
 si5351_get_harmonic_lvl(uint32_t freq){
   uint16_t i;
-  for (i = 0; ; i++){
-    uint32_t f = band_s[i].freq; if (f < 20) f*=config._harmonic_freq_threshold;
+  if (!band_s || band_count <= 1)
+    return 0;
+  uint16_t last = band_count - 1;
+  for (i = 0; i < last; i++){
+    uint64_t f = band_s[i].freq;
+    if (f < 20)
+      f *= config._harmonic_freq_threshold;
     if (freq <= f)
       return i;
   }
-  return i;
+  return last;
 }
 
 /*
@@ -618,10 +636,14 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
       // Calculate and set CH0 and CH1 PLL freq
       si5351_setupPLL_freq(SI5351_REG_PLL_A, (uint64_t)ofreq * fdiv, omul);  // set PLLA freq = (ofreq/omul)*fdiv
       si5351_setupPLL_freq(SI5351_REG_PLL_B, (uint64_t) freq * fdiv,  mul);  // set PLLB freq = ( freq/ mul)*fdiv
-      // Setup CH0 and CH1 constant fdiv divider at change
-      if (band_s[current_band].div != band_s[band].div) {
-        si5351_setupMultisynth(OFREQ_CHANNEL, fdiv<<7, 0, 1, rdiv, ods | SI5351_CLK_PLL_SELECT_A);
-        si5351_setupMultisynth( FREQ_CHANNEL, fdiv<<7, 0, 1, rdiv,  ds | SI5351_CLK_PLL_SELECT_B);
+      // Setup CH0 and CH1 constant fdiv divider / drive strength at mode or band change
+      {
+        int ms_changed = band_s[current_band].mode != SI5351_FIXED_MULT ||
+                         band_s[current_band].div  != band_s[band].div;
+        if (ms_changed || band_s[current_band].opow != band_s[band].opow)
+          si5351_setupMultisynth(OFREQ_CHANNEL, fdiv<<7, 0, 1, rdiv, ods | SI5351_CLK_PLL_SELECT_A);
+        if (ms_changed || band_s[current_band].pow  != band_s[band].pow)
+          si5351_setupMultisynth( FREQ_CHANNEL, fdiv<<7, 0, 1, rdiv,  ds | SI5351_CLK_PLL_SELECT_B);
       }
       // Calculate CH2 freq = CLK2_FREQUENCY, depend from calculated before CH1 PLLB = (freq/mul)*fdiv
       si5351_set_frequency_fixedpll(AUDIO_CODEC_CHANNEL, (uint64_t)freq * fdiv, CLK2_FREQUENCY * mul, rdiv, SI5351_CLK_DRIVE_STRENGTH_2MA | SI5351_CLK_PLL_SELECT_B);

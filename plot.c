@@ -872,7 +872,7 @@ static int getTracesPoints(int t) {
 }
 
 void plot_debug_data(int t, int point, int y) {
-  trace_index[TRACES_MAX + t][point].x = CELLOFFSETX + (point-1) * WIDTH / (sweep_points-1);
+  trace_index[TRACES_MAX + t][point].x = CELLOFFSETX + (sweep_points > 1 ? (point-1) * WIDTH / (sweep_points-1) : 0);
   trace_index[TRACES_MAX + t][point].y = y;
   redraw_request|= REDRAW_AREA;
 }
@@ -1144,6 +1144,8 @@ static void cell_draw_measure(int x0, int y0){
 //           Calculate and cache point coordinates for trace
 //**************************************************************************************
 static void trace_into_index(int t) {
+  if (sweep_points == 0)
+    return;
   uint16_t start = 0, stop = sweep_points - 1, i;
   float (*array)[2] = measured[trace[t].channel];
     index_t *index = trace_index[t];
@@ -1154,7 +1156,7 @@ static void trace_into_index(int t) {
   if (type & RECTANGULAR_GRID_MASK) {                             // Run build for rect grid
     const float dscale = GRIDY / scale;
     if (type & (1<<TRC_SWR)) refpos+= dscale;                     // For SWR need shift value by 1.0 down
-    uint32_t dx = ((WIDTH)<<16) / (sweep_points-1), x = (CELLOFFSETX<<16) + dx * start + 0x8000;
+    uint32_t dx = (sweep_points > 1) ? (((WIDTH)<<16) / (sweep_points-1)) : 0, x = (CELLOFFSETX<<16) + dx * start + 0x8000;
     int32_t y;
     for (i = start; i <= stop; i++, x+= dx) {
       float v = c ? c(i, array[i]) : 0.0f;       // Get value
