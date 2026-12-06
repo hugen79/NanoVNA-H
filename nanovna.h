@@ -316,6 +316,13 @@ extern float measured[2][SWEEP_POINTS_MAX][2];
 #define CALSTAT_INTERPOLATED (1<<9)
 #define CALSTAT_ENHANCED_RESPONSE (1<<10)
 
+#define CALSTAT_RAW_MASK  (CALSTAT_OPEN | CALSTAT_SHORT | CALSTAT_THRU)
+#define CALSTAT_TERM_MASK (CALSTAT_ED | CALSTAT_ES | CALSTAT_ER | CALSTAT_ET | CALSTAT_EX)
+
+static inline bool cal_can_apply(uint16_t status) {
+  return ((status & CALSTAT_RAW_MASK) == 0) && ((status & CALSTAT_TERM_MASK) != 0);
+}
+
 #define ETERM_ED 0 /* error term directivity */
 #define ETERM_ES 1 /* error term source match */
 #define ETERM_ER 2 /* error term refrection tracking */

@@ -785,8 +785,11 @@ static UI_FUNCTION_ADV_CALLBACK(menu_cal_apply_acb) {
     b->icon = (cal_status&CALSTAT_APPLY) ? BUTTON_ICON_CHECK : BUTTON_ICON_NOCHECK;
     return;
   }
-  // toggle applying correction
-  cal_status ^= CALSTAT_APPLY;
+  // toggle applying correction (allow OFF always; allow ON only if valid completed cal)
+  if (cal_status & CALSTAT_APPLY)
+    cal_status &= ~CALSTAT_APPLY;
+  else if (cal_can_apply(cal_status))
+    cal_status |= CALSTAT_APPLY;
   request_to_redraw(REDRAW_CAL_STATUS);
 }
 
