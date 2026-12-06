@@ -1510,7 +1510,12 @@ static FILE_LOAD_CALLBACK(load_snp) {
     sweep_mode &= ~SWEEP_SCAN_GRID;
     current_props._electrical_delay[0] = 0.0f; // Reset delays
     current_props._electrical_delay[1] = 0.0f; // Reset delays
-    current_props._sweep_points = count;
+    while (count < SWEEP_POINTS_MIN) {
+      measured[0][count][0] = measured[0][count][1] = 0.0f;
+      measured[1][count][0] = measured[1][count][1] = 0.0f;
+      count++;
+    }
+    current_props._sweep_points = clamp_sweep_points(count);
     set_sweep_frequency(ST_START, start);
     set_sweep_frequency(ST_STOP, stop);
     request_to_redraw(REDRAW_PLOT);
@@ -2983,7 +2988,7 @@ UI_KEYBOARD_CALLBACK(input_freq) {
   if (b) {
     if (data == ST_VAR && var_freq)
       plot_printf(b->label, sizeof(b->label), "JOG STEP\n " R_LINK_COLOR "%.3q" S_Hz, var_freq);
-    if (data == ST_STEP) b->p1.f = (float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1);
+    if (data == ST_STEP) b->p1.f = (sweep_points > 1) ? ((float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1)) : 0.0f;
     return;
   }
   set_sweep_frequency(data, keyboard_get_freq());
@@ -3086,7 +3091,7 @@ UI_KEYBOARD_CALLBACK(input_xtal) {
 UI_KEYBOARD_CALLBACK(input_harmonic) {
   (void)data;
   if (b) {b->p1.u = config._harmonic_freq_threshold; return;}
-  config._harmonic_freq_threshold = keyboard_get_uint();
+  config._harmonic_freq_threshold = clamp_harmonic_threshold(keyboard_get_uint());
 }
 
 UI_KEYBOARD_CALLBACK(input_vbat) {

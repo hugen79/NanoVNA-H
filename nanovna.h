@@ -189,6 +189,11 @@
 #else
 #define FREQUENCY_THRESHOLD      290000110U
 #endif
+// PROVISIONAL (NANOVNAH-16, open to owner override): keep PLLB in VCO range (>= 800 MHz
+// for 4*T and <= 1360 MHz for 4*T) and preserve monotone threshold ordering across
+// band_strategy_H4_SI5351, band_strategy_36H_MS5351, and band_strategy_37H_SJWCH5351.
+#define HARMONIC_THRESHOLD_MIN   200000000U
+#define HARMONIC_THRESHOLD_MAX   340000000U
 
 // XTAL frequency on si5351
 #define XTALFREQ                 26000000U
@@ -1443,6 +1448,22 @@ int plot_printf(char *str, int, const char *fmt, ...);
 #define PULSE do { palClearPad(GPIOC, GPIOC_LED); palSetPad(GPIOC, GPIOC_LED);} while(0)
 
 #define ARRAY_COUNT(a)    (sizeof(a)/sizeof(*(a)))
+
+static inline uint32_t clamp_harmonic_threshold(uint32_t value) {
+  if (value < HARMONIC_THRESHOLD_MIN)
+    return HARMONIC_THRESHOLD_MIN;
+  if (value > HARMONIC_THRESHOLD_MAX)
+    return HARMONIC_THRESHOLD_MAX;
+  return value;
+}
+
+static inline uint16_t clamp_sweep_points(uint16_t points) {
+  if (points < SWEEP_POINTS_MIN)
+    return SWEEP_POINTS_MIN;
+  if (points > SWEEP_POINTS_MAX)
+    return SWEEP_POINTS_MAX;
+  return points;
+}
 // Speed profile definition
 #define START_PROFILE   systime_t time = chVTGetSystemTimeX();
 #define STOP_PROFILE    {lcd_printfV(1, 1, "T:%08d", chVTGetSystemTimeX() - time);}

@@ -121,11 +121,13 @@ float linear_interpolation(float y1, float y2, float x) {
 }
 
 static bool measure_get_value(uint16_t ch, freq_t f, float *data){
-  if (f < frequency0 || f > frequency1)
+  if (sweep_points < 3 || f < frequency0 || f > frequency1)
     return false;
   // Search k1
   uint32_t _points = sweep_points - 1;
   freq_t span = frequency1 - frequency0;
+  if (span == 0)
+    return false;
   uint32_t idx = (uint64_t)(f - frequency0) * (uint64_t)_points / span;
   if ((uint32_t)(idx - 1) > _points - 2) return false;  // Need 0 < idx < _points
   uint64_t v = (uint64_t)span * idx + _points/2;

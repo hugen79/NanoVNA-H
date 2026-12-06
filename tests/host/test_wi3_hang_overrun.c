@@ -511,9 +511,10 @@ static void test_syn07_lever_and_step_round(void) {
   const uint32_t up_cases[] = {100000000u, 200000000u, 400000000u,
                                FREQUENCY_MAX / 4u, FREQUENCY_MAX / 4u + 1u,
                                1034000000u, 1500000000u, FREQUENCY_MAX};
+  const uint32_t max_valid_span = (FREQUENCY_MAX - FREQUENCY_MIN) & ~1u;
   const uint32_t up_want[]  = {200000000u, 500000000u, 1000000000u,
-                               FREQUENCY_MAX, FREQUENCY_MAX,
-                               FREQUENCY_MAX, FREQUENCY_MAX, FREQUENCY_MAX};
+                               max_valid_span, max_valid_span,
+                               max_valid_span, max_valid_span, max_valid_span};
   for (size_t i = 0; i < sizeof(up_cases) / sizeof(up_cases[0]); i++) {
     reset_host_state();
     lever_mode = LM_FREQ_1;

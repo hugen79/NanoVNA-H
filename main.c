@@ -725,7 +725,7 @@ VNA_SHELL_FUNCTION(cmd_threshold)
                  "current: %u" VNA_SHELL_NEWLINE_STR, "threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
     return;
   }
-  value = my_atoui(argv[0]);
+  value = clamp_harmonic_threshold(my_atoui(argv[0]));
   config._harmonic_freq_threshold = value;
 }
 
@@ -1005,7 +1005,7 @@ static void load_settings(void) {
     backup_0 bk = {.v = get_backup_data32(0)};
     if (bk.v != 0) {                                             // if backup data valid
       if (bk.id < SAVEAREA_MAX && caldata_recall(bk.id) == 0) {  // Slot valid and Load ok
-        sweep_points = bk.points;                                // Restore settings depend from calibration data
+        sweep_points = clamp_sweep_points(bk.points);            // Restore settings depend from calibration data
         frequency0 = get_backup_data32(1);
         frequency1 = get_backup_data32(2);
         var_freq   = get_backup_data32(3);
@@ -1585,9 +1585,10 @@ set_sweep_frequency(uint16_t type, freq_t freq)
     freq = FREQUENCY_MIN;
   // One point step input, so change stop freq or span depend from mode
   if (type == ST_STEP) {
-    freq*= (sweep_points - 1);
+    uint64_t total = (uint64_t)freq * (sweep_points > 1 ? (sweep_points - 1) : 0);
     type = FREQ_IS_CENTERSPAN() ? ST_SPAN : ST_STOP;
-    if (type == ST_STOP) freq+= frequency0;
+    if (type == ST_STOP) total += frequency0;
+    freq = total > FREQUENCY_MAX ? FREQUENCY_MAX : (freq_t)total;
   }
   if (freq > FREQUENCY_MAX)
     freq = FREQUENCY_MAX;
@@ -1608,7 +1609,7 @@ set_sweep_frequency(uint16_t type, freq_t freq)
     case ST_CENTER:
       FREQ_CENTERSPAN();
       center = freq;
-      span   = (frequency1 - frequency0 + 1)>>1;
+      span   = (frequency1 > frequency0) ? (((uint64_t)frequency1 - frequency0 + 1) >> 1) : 0;
       if (span > center - FREQUENCY_MIN)
         span = (center - FREQUENCY_MIN);
       if (span > FREQUENCY_MAX - center)
@@ -1620,6 +1621,8 @@ set_sweep_frequency(uint16_t type, freq_t freq)
       FREQ_CENTERSPAN();
       center = get_sweep_frequency(ST_CENTER);
       span = freq>>1;
+      if (span > ((FREQUENCY_MAX - FREQUENCY_MIN) >> 1))
+        span = ((FREQUENCY_MAX - FREQUENCY_MIN) >> 1);
       if (center < FREQUENCY_MIN + span)
         center = FREQUENCY_MIN + span;
       if (center > FREQUENCY_MAX - span)
