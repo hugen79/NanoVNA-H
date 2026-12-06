@@ -476,7 +476,8 @@ static float phase(int i, const float *v) {
 //**************************************************************************************
 // Group delay
 //**************************************************************************************
-static float groupdelay(const float *v, const float *w, uint32_t deltaf) {
+static float groupdelay(const float *v, const float *w, float deltaf) {
+  if (deltaf == 0.0f) return 0.0f;
 #if 1
   // atan(w)-atan(v) = atan((w-v)/(1+wv)), for complex v and w result q = v / w
   float r = w[0]*v[0] + w[1]*v[1];
@@ -701,9 +702,10 @@ static float s21_qualityfactor(int i, const float *v) {
 // Group delay
 //**************************************************************************************
 float groupdelay_from_array(int i, const float *v) {
+  if (sweep_points <= 1) return 0.0f;
   int bottom = (i ==              0) ? 0 : -1; // get prev point
   int top    = (i == sweep_points-1) ? 0 :  1; // get next point
-  freq_t deltaf = get_sweep_frequency(ST_SPAN) / ((sweep_points - 1) / (top - bottom));
+  float deltaf = (float)get_sweep_frequency(ST_SPAN) * (top - bottom) / (sweep_points - 1);
   return groupdelay(&v[2*bottom], &v[2*top], deltaf);
 }
 
@@ -807,7 +809,7 @@ static void trace_print_value_string(int xpos, int ypos, int t, int index, int i
   get_value_cb_t c = trace_info_list[type].get_value_cb;
   if (c){                                                               // Run standard get value function from table
     float v = c(index, coeff);                                          // Get value
-    if (index_ref >= 0 && !vna_isinff(v)) v-=c(index, array[index_ref]);// Calculate delta value
+    if (index_ref >= 0 && !vna_isinff(v)) v-=c(index_ref, array[index_ref]);// Calculate delta value
     cell_printf(xpos, ypos, format, v, trace_info_list[type].symbol);
   }
   else { // Need custom marker format for SMITH / POLAR

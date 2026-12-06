@@ -44,8 +44,12 @@ void adc_init(void)
   VNA_ADC->IER = 0;
 
   /* Calibration procedure.*/
+  if (VNA_ADC->CR & ADC_CR_ADSTART) {
+    VNA_ADC->CR |= ADC_CR_ADSTP;
+    while (VNA_ADC->CR & ADC_CR_ADSTP);
+  }
   if (VNA_ADC->CR & ADC_CR_ADEN) {  //Ensure that ADEN = 0
-    VNA_ADC->CR |= ~ADC_CR_ADDIS;      // Disable ADC
+    VNA_ADC->CR |= ADC_CR_ADDIS;       // Disable ADC
     while (VNA_ADC->CR & ADC_CR_ADEN); // Wait completion
   }
   VNA_ADC->CR |= ADC_CR_ADCAL;  //Launch the calibration by setting ADCAL
