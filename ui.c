@@ -1999,7 +1999,11 @@ static FILE_LOAD_CALLBACK(load_cmd) {
   FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
+  // Isolate chunk + command line above non-cell draw region [0..2048) and below fs_file
+  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
+                     sizeof(FATFS) + sizeof(FIL) + 256U + 128U + 2048U,
+                 "spi_buffer too small to isolate load_cmd from draw region");
+  char *buf_8 = ((char *)fs_file) - buffer_size - line_size;
   char *line  = buf_8 + buffer_size;
   while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {

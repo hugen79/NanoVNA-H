@@ -3359,7 +3359,10 @@ bool sd_card_load_config(void){
 
   // Disable shell output (not allow shell_printf write, but not block other output!!)
   shell_stream = NULL;
-  char *buf = (char *)spi_buffer;
+  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
+                     sizeof(FATFS) + sizeof(FIL) + 512U + 2048U,
+                 "spi_buffer too small to isolate sd_card_load_config from draw region");
+  char *buf = ((char *)fs_file) - 512;
   UINT size = 0;
   FRESULT res;
 
