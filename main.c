@@ -250,7 +250,10 @@ static THD_FUNCTION(Thread1, arg)
     while (shell_function) {
       shell_function(shell_nargs - 1, &shell_args[1]);
       shell_function = 0;
+      osalSysLock();
       osalThreadDequeueNextI(&shell_thread, MSG_OK);
+      osalOsRescheduleS();
+      osalSysUnlock();
     }
     // Process UI inputs
     sweep_mode|= SWEEP_UI_MODE;
@@ -1260,6 +1263,7 @@ VNA_SHELL_FUNCTION(cmd_dump)
 
   tlv320aic3204_select(0);
   DSP_START(DELAY_SWEEP_START);
+  wait_count = ARRAY_COUNT(dump) / (AUDIO_BUFFER_LEN / 2);
   while (dump_len > 0) {__WFI();}
   for (i = 0, j = 0; i < len; i++) {
     shell_printf("%6d ", dump[i]);
@@ -3024,7 +3028,7 @@ static const VNAShellCommand commands[] =
     {"smooth"      , cmd_smooth      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
 #ifdef ENABLE_CONFIG_COMMAND
-    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
+    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #endif
 #ifdef __USE_SERIAL_CONSOLE__
 #ifdef ENABLE_USART_COMMAND
@@ -3112,6 +3116,7 @@ static bool usb_IsActive(void){
 
 // Reset shell I/O queue
 void shell_reset_console(void){
+  osalSysLock();
   // Reset I/O queue over USB (for USB need also connect/disconnect)
   if (usb_IsActive()){
     if (VNA_MODE(VNA_MODE_CONNECTION))
@@ -3122,6 +3127,7 @@ void shell_reset_console(void){
   // Reset I/O queue over Serial
   qResetI(&SD1.oqueue);
   qResetI(&SD1.iqueue);
+  osalSysUnlock();
   // Prepare I/O for shell_stream
   PREPARE_STREAM;
 }
@@ -3260,7 +3266,9 @@ static void VNAShell_executeLine(char *line)
     if (cmd_flag & CMD_WAIT_MUTEX) {
       shell_function = scp->sc_function;
       // Wait execute command in sweep thread
+      osalSysLock();
       osalThreadEnqueueTimeoutS(&shell_thread, TIME_INFINITE);
+      osalSysUnlock();
 //      do {
 //        chThdSleepMilliseconds(10);
 //      } while (shell_function);

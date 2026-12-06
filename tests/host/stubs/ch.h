@@ -35,15 +35,25 @@ extern systime_t host_systime;
 static inline systime_t chVTGetSystemTimeX(void) { return host_systime; }
 static inline void chSysInit(void) {}
 static inline void chRegSetThreadName(const char *name) { (void)name; }
-static inline void chThdSleepMilliseconds(uint32_t ms) { (void)ms; }
 static inline thread_t *chThdCreateStatic(void *wsp, size_t size, tprio_t prio, void (*pf)(void *), void *arg) {
   (void)wsp; (void)size; (void)prio; (void)pf; (void)arg;
   return NULL;
 }
+#ifdef HOST_CUSTOM_OSAL_HOOKS
+void chThdSleepMilliseconds(uint32_t ms);
+void osalSysLock(void);
+void osalSysUnlock(void);
+void osalThreadDequeueNextI(threads_queue_t *tqp, msg_t msg);
+msg_t osalThreadEnqueueTimeoutS(threads_queue_t *tqp, systime_t time);
+void osalOsRescheduleS(void);
+#else
+static inline void chThdSleepMilliseconds(uint32_t ms) { (void)ms; }
 static inline void osalSysLock(void) {}
 static inline void osalSysUnlock(void) {}
 static inline void osalThreadDequeueNextI(threads_queue_t *tqp, msg_t msg) { (void)tqp; (void)msg; }
 static inline msg_t osalThreadEnqueueTimeoutS(threads_queue_t *tqp, systime_t time) { (void)tqp; (void)time; return MSG_OK; }
+static inline void osalOsRescheduleS(void) {}
+#endif
 static inline void osalThreadQueueObjectInit(threads_queue_t *tqp) { (void)tqp; }
 
 extern void host_wfi_hook(void);

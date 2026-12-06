@@ -83,12 +83,20 @@ static inline void halInit(void) {}
 static inline void boardInit(void) {}
 static inline void sduObjectInit(SerialUSBDriver *sdup) { (void)sdup; }
 static inline void sduStart(SerialUSBDriver *sdup, const SerialUSBConfig *cfg) { (void)sdup; (void)cfg; }
+#ifdef HOST_CUSTOM_HAL_HOOKS
+int usbGetDriverStateI(void *usbp);
+void sduDisconnectI(SerialUSBDriver *sdup);
+void sduConfigureHookI(SerialUSBDriver *sdup);
+void qResetI(void *q);
+#else
 static inline int usbGetDriverStateI(void *usbp) { (void)usbp; return 0; }
+static inline void sduDisconnectI(SerialUSBDriver *sdup) { (void)sdup; }
+static inline void sduConfigureHookI(SerialUSBDriver *sdup) { (void)sdup; }
+static inline void qResetI(void *q) { (void)q; }
+#endif
 static inline void usbDisconnectBus(void *usbp) { (void)usbp; }
 static inline void usbStart(void *usbp, const USBConfig *cfg) { (void)usbp; (void)cfg; }
 static inline void usbConnectBus(void *usbp) { (void)usbp; }
-static inline void sduDisconnectI(SerialUSBDriver *sdup) { (void)sdup; }
-static inline void sduConfigureHookI(SerialUSBDriver *sdup) { (void)sdup; }
 static inline size_t chnReadTimeout(void *chn, uint8_t *bp, size_t n, systime_t time) { (void)chn; (void)bp; (void)n; (void)time; return 0; }
 static inline size_t chnWriteTimeout(void *chn, const uint8_t *bp, size_t n, systime_t time) { (void)chn; (void)bp; (void)n; (void)time; return n; }
 static inline size_t streamWrite(void *s, const void *b, size_t n) { (void)s; (void)b; return n; }
@@ -98,7 +106,6 @@ static inline size_t sdWriteTimeout(void *s, const uint8_t *b, size_t n, systime
 static inline size_t sdReadTimeout(void *s, uint8_t *b, size_t n, systime_t t) { (void)s; (void)b; (void)n; (void)t; return 0; }
 static inline void sdSetBaudrate(void *s, uint32_t b) { (void)s; (void)b; }
 static inline void sdStart(void *s, const SerialConfig *c) { (void)s; (void)c; }
-static inline void qResetI(void *q) { (void)q; }
 static inline void rccEnableDMA1(bool lp) { (void)lp; }
 
 #endif
