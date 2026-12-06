@@ -313,6 +313,22 @@ toggle_sweep(void)
     restore_sweep_grid();
 }
 
+bool
+prepare_touchstone_export(void)
+{
+  bool is_td = (props_mode & DOMAIN_MODE) == DOMAIN_TIME;
+  if (is_td || p_sweep < sweep_points)
+    sweep(false, get_sweep_mask());
+  return is_td;
+}
+
+void
+restore_domain_mode(void)
+{
+  if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME)
+    transform_domain(get_sweep_mask());
+}
+
 //
 //  Optimized Kaiser window functions for transform domain
 //
@@ -2992,7 +3008,7 @@ static const VNAShellCommand commands[] =
 #ifdef ENABLE_SCANBIN_COMMAND
     {"scan_bin"    , cmd_scan_bin    , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
 #endif
-    {"data"        , cmd_data        , 0},
+    {"data"        , cmd_data        , CMD_WAIT_MUTEX},
     {"frequencies" , cmd_frequencies , 0},
     {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
     {"sweep"       , cmd_sweep       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
@@ -3339,18 +3355,16 @@ bool sd_card_load_config(void){
   shell_stream = NULL;
   char *buf = (char *)spi_buffer;
   UINT size = 0;
+  FRESULT res;
 
   uint16_t j = 0, i;
-  while (f_read(fs_file, buf, 512, &size) == FR_OK && size > 0){
+  while ((res = f_read(fs_file, buf, 512, &size)) == FR_OK && size > 0){
     i = 0;
     while (i < size) {
       uint8_t c = buf[i++];
-      // New line (Enter)
-      if (c == '\r') {
-//        shell_line[j  ] = '\r';
-//        shell_line[j+1] = '\n';
-//        shell_line[j+2] = 0;
-//        shell_printf(shell_line);
+      // New line (CR, LF, or CRLF)
+      if (c == '\r' || c == '\n') {
+        if (j == 0) continue;
         shell_line[j] = 0; j = 0;
         const VNAShellCommand *scp = VNAShell_parceLine(shell_line);
         if (scp && (scp->flags&CMD_RUN_IN_LOAD))
@@ -3363,6 +3377,12 @@ bool sd_card_load_config(void){
       if (j < VNA_SHELL_MAX_LENGTH - 1)
         shell_line[j++] = (char)c;
     }
+  }
+  if (res == FR_OK && j > 0) {
+    shell_line[j] = 0;
+    const VNAShellCommand *scp = VNAShell_parceLine(shell_line);
+    if (scp && (scp->flags&CMD_RUN_IN_LOAD))
+      scp->sc_function(shell_nargs - 1, &shell_args[1]);
   }
   f_close(fs_file);
   PREPARE_STREAM;

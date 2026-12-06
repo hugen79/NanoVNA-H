@@ -263,6 +263,7 @@ void lcd_set_flip(bool flip) { g_lcd_flip_calls++; g_lcd_last_flip = flip; }
 
 void plot_init(void) {}
 int plot_printf(char *str, int len, const char *fmt, ...) { (void)str; (void)len; (void)fmt; return 0; }
+int plot_printf_dot(char *str, int len, const char *fmt, ...) { (void)str; (void)len; (void)fmt; return 0; }
 void plot_set_measure_mode(uint8_t mode) { (void)mode; }
 uint16_t plot_get_measure_channels(void) { return 0; }
 void draw_all(void) {
@@ -296,6 +297,7 @@ FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) { (void)fp; (void)path; (v
 FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) { (void)fp; (void)buff; (void)btr; if (br) *br = 0; return FR_OK; }
 FRESULT f_write(FIL *fp, const void *buff, UINT btw, UINT *bw) { (void)fp; (void)buff; (void)btw; if (bw) *bw = 0; return FR_OK; }
 FRESULT f_close(FIL *fp) { (void)fp; return FR_OK; }
+FRESULT f_lseek(FIL *fp, FSIZE_t ofs) { (void)fp; (void)ofs; return FR_OK; }
 FRESULT f_opendir(DIR *dp, const TCHAR *path) { (void)dp; (void)path; return FR_NO_PATH; }
 FRESULT f_closedir(DIR *dp) { (void)dp; return FR_OK; }
 FRESULT f_readdir(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }

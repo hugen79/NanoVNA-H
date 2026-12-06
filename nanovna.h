@@ -20,6 +20,8 @@
  */
 #pragma once
 #include "ch.h"
+#include "hal.h"
+#include <stdarg.h>
 
 //#define __MS5351__
 #define __ZEETK__
@@ -1455,6 +1457,12 @@ extern uint8_t operation_requested;
  * misclinous
  */
 int plot_printf(char *str, int, const char *fmt, ...);
+int plot_printf_dot(char *str, int size, const char *fmt, ...);
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap);
+uint32_t properties_checksum_step(uint32_t value, const void *start, size_t len);
+uint32_t properties_checksum(const properties_t *src);
+bool prepare_touchstone_export(void);
+void restore_domain_mode(void);
 #define PULSE do { palClearPad(GPIOC, GPIOC_LED); palSetPad(GPIOC, GPIOC_LED);} while(0)
 
 #define ARRAY_COUNT(a)    (sizeof(a)/sizeof(*(a)))

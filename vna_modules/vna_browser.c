@@ -74,7 +74,7 @@ static void browser_draw_button(int idx, const char *txt) {
   b.border = (idx == selection) ? BROWSER_BUTTON_BORDER|BUTTON_BORDER_FALLING : BROWSER_BUTTON_BORDER|BUTTON_BORDER_RISE;
   if (txt == NULL) b.border|= BUTTON_BORDER_NO_FILL;
   ui_draw_button(btn.x, btn.y, btn.w, btn.h, &b);
-  if (txt) lcd_printf(btn.x + btn.ofs, btn.y + (btn.h - FONT_STR_HEIGHT) / 2, txt);
+  if (txt) lcd_printf(btn.x + btn.ofs, btn.y + (btn.h - FONT_STR_HEIGHT) / 2, "%s", txt);
 }
 
 static bool compare_ext(const char *name, const char *ext) {

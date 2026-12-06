@@ -35,14 +35,20 @@ static uintptr_t calibration_slot_area(int id) {
   return (uintptr_t)SAVE_PROP_CONFIG_ADDR + (uintptr_t)id * SAVE_PROP_CONFIG_SIZE;
 }
 
-static uint32_t checksum(const void *start, size_t len) {
-  uint32_t *p = (uint32_t*)start;
-  uint32_t value = 0;
-  // align by sizeof(uint32_t)
-  len = (len + sizeof(uint32_t)-1)/sizeof(uint32_t);
+uint32_t properties_checksum_step(uint32_t value, const void *start, size_t len) {
+  const uint32_t *p = (const uint32_t *)start;
+  len = (len + sizeof(uint32_t) - 1) / sizeof(uint32_t);
   while (len-- > 0)
     value = __ROR(value, 31) + *p++;
   return value;
+}
+
+static uint32_t checksum(const void *start, size_t len) {
+  return properties_checksum_step(0, start, len);
+}
+
+uint32_t properties_checksum(const properties_t *src) {
+  return checksum(src, sizeof(*src) - sizeof(src->checksum));
 }
 
 int config_save(void) {

@@ -1,0 +1,744 @@
+#include <math.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "tests/host/stubs/hal.h"
+
+static GPIO_TypeDef host_gpioa, host_gpiob;
+static TIM_TypeDef host_tim3;
+static struct {
+  uint32_t BDCR;
+} host_rcc;
+
+#define GPIOA (&host_gpioa)
+#define GPIOB (&host_gpiob)
+#define TIM3  (&host_tim3)
+#define RCC   (&host_rcc)
+#define STM32_RTCSEL_MASK 3u
+#define STM32_RTCSEL_LSE  1u
+
+#define GPIOA_LEVER1 1
+#define GPIOA_PUSH   2
+#define GPIOA_LEVER2 3
+#define GPIOA_XP     4
+#define GPIOA_YP     5
+#define GPIOB_XN     6
+#define GPIOB_YN     7
+#define GPIOB_SD_CS  8
+
+static inline void boardDFUEnter(void) {}
+
+#define _base_sequential_stream_methods \
+  size_t (*write)(void *, const uint8_t *, size_t); \
+  size_t (*read)(void *, uint8_t *, size_t); \
+  msg_t (*put)(void *, uint8_t); \
+  msg_t (*get)(void *);
+
+typedef struct {
+  _base_sequential_stream_methods
+} HostStreamVMT;
+
+typedef struct {
+  const HostStreamVMT *vmt;
+} HostStream;
+
+static inline msg_t streamPut(void *ip, uint8_t b) {
+  HostStream *s = (HostStream *)ip;
+  return (s && s->vmt && s->vmt->put) ? s->vmt->put(ip, b) : MSG_OK;
+}
+
+#define main firmware_main
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wundef"
+#include "../../common.c"
+#define CHPRINTF_USE_FLOAT TRUE
+#include "../../chprintf.c"
+static config_t g_host_flash_config;
+static uint8_t  g_host_flash_props[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
+#undef SAVE_CONFIG_ADDR
+#undef SAVE_PROP_CONFIG_ADDR
+#define SAVE_CONFIG_ADDR      ((uintptr_t)&g_host_flash_config)
+#define SAVE_PROP_CONFIG_ADDR ((uintptr_t)g_host_flash_props)
+#include "../../dsp.c"
+#pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
+#include "../../data_storage.c"
+#pragma GCC diagnostic pop
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+#pragma GCC diagnostic ignored "-Wsign-compare"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wformat"
+#pragma GCC diagnostic ignored "-Wundef"
+#if defined(__GNUC__) && __GNUC__ >= 12
+#pragma GCC diagnostic ignored "-Wdangling-pointer"
+#endif
+#include "../../main.c"
+extern inline freq_t get_sweep_frequency(uint16_t type);
+extern inline uint32_t get_backup_data32(uint16_t id);
+extern inline void set_backup_data32(uint16_t id, uint32_t data);
+#pragma GCC diagnostic ignored "-Waddress"
+#pragma GCC diagnostic ignored "-Warray-bounds"
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+#pragma GCC diagnostic ignored "-Wunused-but-set-variable"
+#include "../../plot.c"
+static uint8_t g_host_flash_bin[256] = { 0xA5, 0x5A, 0x11, 0x22 };
+#undef FLASH_START_ADDRESS
+#undef FLASH_TOTAL_SIZE
+#define FLASH_START_ADDRESS ((uintptr_t)g_host_flash_bin)
+#define FLASH_TOTAL_SIZE    sizeof(g_host_flash_bin)
+#include "../../ui.c"
+#pragma GCC diagnostic pop
+#undef main
+
+#define CHECK(cond) \
+  do { \
+    if (!(cond)) { \
+      fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+      exit(1); \
+    } \
+  } while (0)
+
+systime_t host_systime = 0;
+GPIO_TypeDef host_gpioc;
+RTC_TypeDef host_rtc;
+
+const USBConfig usbcfg = {0};
+USBDriver USBD1 = {0};
+SerialUSBConfig serusbcfg = {&USBD1};
+SerialUSBDriver SDU1 = {0, &serusbcfg, 0, 0};
+SerialUSBDriver SD1 = {0, &serusbcfg, 0, 0};
+
+pixel_t spi_buffer[SPI_BUFFER_SIZE];
+pixel_t foreground_color = 0;
+pixel_t background_color = 0;
+uint8_t touch_cal_status = 0;
+int16_t adc_vbat_value = 4000;
+const uint8_t x5x7_bits[256 * 8] = {0};
+const uint8_t x6x10_bits[256 * 10] = {0};
+const uint8_t numfont16x22[20 * 11] = {0};
+
+static char g_shell_out[16384];
+static size_t g_shell_out_len = 0;
+static msg_t host_stream_put(void *ip, uint8_t b) {
+  (void)ip;
+  if (g_shell_out_len + 1 < sizeof(g_shell_out)) {
+    g_shell_out[g_shell_out_len++] = (char)b;
+    g_shell_out[g_shell_out_len] = '\0';
+  }
+  return MSG_OK;
+}
+static size_t host_stream_write(void *ip, const uint8_t *bp, size_t n) {
+  for (size_t i = 0; i < n; i++)
+    host_stream_put(ip, bp[i]);
+  return n;
+}
+static const HostStreamVMT g_host_stream_vmt = { host_stream_write, NULL, host_stream_put, NULL };
+static HostStream g_host_stream = { &g_host_stream_vmt };
+
+static int g_lcd_printf_calls = 0;
+static int g_lcd_unsafe_fmt = 0;
+static char g_last_lcd_text[256];
+static char g_msgbox_hdr[256];
+static char g_msgbox_txt[256];
+
+static uint8_t g_sd_buf[262144];
+static size_t  g_sd_size = 0;
+static size_t  g_sd_pos = 0;
+static FRESULT g_sd_open_res = FR_OK;
+static FRESULT g_sd_write_res = FR_OK;
+static FRESULT g_sd_read_res = FR_OK;
+static FRESULT g_sd_close_res = FR_OK;
+static int     g_sd_short_write_on_call = -1;
+static int     g_sd_write_calls = 0;
+static int     g_sd_short_read_on_call = -1;
+static int     g_sd_read_calls = 0;
+
+static void reset_sd_mock(void) {
+  memset(g_sd_buf, 0, sizeof(g_sd_buf));
+  g_sd_size = 0;
+  g_sd_pos = 0;
+  g_sd_open_res = FR_OK;
+  g_sd_write_res = FR_OK;
+  g_sd_read_res = FR_OK;
+  g_sd_close_res = FR_OK;
+  g_sd_short_write_on_call = -1;
+  g_sd_write_calls = 0;
+  g_sd_short_read_on_call = -1;
+  g_sd_read_calls = 0;
+}
+
+static void sd_load_bytes(const void *data, size_t len) {
+  reset_sd_mock();
+  CHECK(len <= sizeof(g_sd_buf));
+  memcpy(g_sd_buf, data, len);
+  g_sd_size = len;
+}
+
+static void reset_lcd_capture(void) {
+  g_lcd_printf_calls = 0;
+  g_lcd_unsafe_fmt = 0;
+  g_last_lcd_text[0] = '\0';
+  g_msgbox_hdr[0] = '\0';
+  g_msgbox_txt[0] = '\0';
+}
+
+int lcd_printf(int x, int y, const char *fmt, ...) {
+  (void)x; (void)y;
+  g_lcd_printf_calls++;
+  if (strcmp(fmt, "%s") == 0) {
+    va_list ap;
+    va_start(ap, fmt);
+    const char *s = va_arg(ap, const char *);
+    snprintf(g_last_lcd_text, sizeof(g_last_lcd_text), "%s", s ? s : "(null)");
+    if (g_msgbox_hdr[0] == '\0')
+      snprintf(g_msgbox_hdr, sizeof(g_msgbox_hdr), "%s", g_last_lcd_text);
+    else
+      snprintf(g_msgbox_txt, sizeof(g_msgbox_txt), "%s", g_last_lcd_text);
+    va_end(ap);
+    return (int)strlen(g_last_lcd_text);
+  }
+  if (strchr(fmt, '%') && strcmp(fmt, "TOUCH %s *") != 0 && strcmp(fmt, "%3d %3d ") != 0)
+    g_lcd_unsafe_fmt++;
+  return 0;
+}
+int lcd_printfV(int x, int y, const char *fmt, ...) { (void)x; (void)y; (void)fmt; return 0; }
+void lcd_fill(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+void lcd_bulk(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+void lcd_read_memory(int x, int y, int w, int h, uint16_t *out) {
+  (void)x; (void)y; (void)h;
+  for (int i = 0; i < w; i++)
+    out[i] = (uint16_t)(0x1234u + i);
+}
+void lcd_blitBitmap(uint16_t x, uint16_t y, uint16_t w, uint16_t h, const uint8_t *b) {
+  (void)x; (void)y; (void)w; (void)h; (void)b;
+}
+void (lcd_bulk_continue)(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+pixel_t *(lcd_get_cell_buffer)(void) { return spi_buffer; }
+void lcd_bulk_finish(void) {}
+void lcd_line(int x0, int y0, int x1, int y1) { (void)x0; (void)y0; (void)x1; (void)y1; }
+int lcd_drawchar_size(uint8_t ch, int x, int y, uint8_t s) { (void)ch; (void)x; (void)y; (void)s; return 0; }
+void lcd_drawfont(uint8_t ch, int x, int y) { (void)ch; (void)x; (void)y; }
+void lcd_init(void) {}
+void lcd_clear_screen(void) {}
+void lcd_set_foreground(uint16_t fg) { (void)fg; }
+void lcd_set_background(uint16_t bg) { (void)bg; }
+void lcd_set_colors(uint16_t fg, uint16_t bg) { (void)fg; (void)bg; }
+void lcd_set_font(int type) { (void)type; }
+void lcd_set_flip(bool f) { (void)f; }
+void lcd_drawstring_size(const char *s, int x, int y, uint8_t sz) { (void)s; (void)x; (void)y; (void)sz; }
+
+DSTATUS disk_initialize(BYTE pdrv) { (void)pdrv; return 0; }
+FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) { (void)fs; (void)path; (void)opt; return FR_OK; }
+FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
+  (void)fp; (void)path;
+  if (g_sd_open_res != FR_OK) return g_sd_open_res;
+  if (mode & FA_CREATE_ALWAYS) {
+    g_sd_size = 0;
+    g_sd_pos = 0;
+  } else {
+    g_sd_pos = 0;
+  }
+  return FR_OK;
+}
+FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
+  (void)fp;
+  if (g_sd_read_res != FR_OK) { if (br) *br = 0; return g_sd_read_res; }
+  size_t rem = g_sd_pos < g_sd_size ? g_sd_size - g_sd_pos : 0;
+  size_t n = btr < rem ? btr : rem;
+  if (g_sd_short_read_on_call == g_sd_read_calls && n > 0)
+    n--;
+  g_sd_read_calls++;
+  if (n > 0) memcpy(buff, g_sd_buf + g_sd_pos, n);
+  g_sd_pos += n;
+  if (br) *br = (UINT)n;
+  return FR_OK;
+}
+FRESULT f_write(FIL *fp, const void *b, UINT btw, UINT *bw) {
+  (void)fp;
+  if (g_sd_write_res != FR_OK) { if (bw) *bw = 0; return g_sd_write_res; }
+  UINT n = btw;
+  if (g_sd_short_write_on_call == g_sd_write_calls && n > 0)
+    n--;
+  g_sd_write_calls++;
+  CHECK(g_sd_pos + n <= sizeof(g_sd_buf));
+  if (n > 0) memcpy(g_sd_buf + g_sd_pos, b, n);
+  g_sd_pos += n;
+  if (g_sd_pos > g_sd_size) g_sd_size = g_sd_pos;
+  if (bw) *bw = n;
+  return FR_OK;
+}
+FRESULT f_lseek(FIL *fp, FSIZE_t ofs) {
+  (void)fp;
+  if (ofs > g_sd_size) return FR_INT_ERR;
+  g_sd_pos = (size_t)ofs;
+  return FR_OK;
+}
+FRESULT f_close(FIL *fp) { (void)fp; return g_sd_close_res; }
+FRESULT f_opendir(DIR *dp, const TCHAR *p) { (void)dp; (void)p; return FR_NO_PATH; }
+FRESULT f_closedir(DIR *dp) { (void)dp; return FR_OK; }
+FRESULT f_readdir(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }
+FRESULT f_findnext(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }
+FRESULT f_unlink(const TCHAR *p) { (void)p; return FR_OK; }
+
+static bool g_inject_sample = false;
+static float g_mock_s11[2] = {0.25f, -0.5f};
+static float g_mock_s21[2] = {0.125f, 0.375f};
+static uint8_t g_current_chan = 0;
+static int g_sweep_sample_calls = 0;
+static int g_fft_calls = 0;
+
+void palSetPadMode(GPIO_TypeDef *p, int b, uint32_t m) { (void)p; (void)b; (void)m; }
+void startTimer(TIM_TypeDef *t, uint32_t p) { (void)t; (void)p; }
+void initI2S(void *b, uint16_t c) { (void)b; (void)c; }
+void initPal(void) {}
+void initTimers(void) {}
+void extStart(void) {}
+void ext_channel_enable(uint16_t c, uint16_t m) { (void)c; (void)m; }
+void adc_init(void) {}
+uint16_t adc_single_read(uint32_t ch) { (void)ch; return 0; }
+void adc_start_analog_watchdog(void) {}
+void adc_stop_analog_watchdog(void) {}
+int16_t adc_vbat_read(void) { return 4000; }
+void i2c_set_timings(uint32_t t) { (void)t; }
+void i2c_start(void) {}
+void tlv320aic3204_init(void) {}
+void tlv320aic3204_select(uint8_t c) { g_current_chan = c; }
+void si5351_init(void) {}
+void si5351_set_band_mode(uint16_t m) { (void)m; }
+int si5351_set_frequency(uint32_t f, uint8_t p) { (void)f; (void)p; return 0; }
+void si5351_set_frequency_offset(int32_t o) { (void)o; }
+void si5351_set_power(uint8_t p) { (void)p; }
+void si5351_set_tcxo(uint32_t x) { (void)x; }
+uint32_t si5351_get_harmonic_lvl(uint32_t f) { (void)f; return 0; }
+void rtc_init(void) {}
+uint32_t rtc_get_FAT(void) { return 0; }
+float rtc_get_cal(void) { return 0.0f; }
+void rtc_set_cal(float ppm) { (void)ppm; }
+uint32_t rtc_get_tr_bin(void) { return 0; }
+uint32_t rtc_get_dr_bin(void) { return 0; }
+void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
+void flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; }
+void flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { memcpy(d, s, sz); }
+void vna_fft(float *d, int l, int dir) { (void)d; (void)l; (void)dir; }
+void vna_sincosf(float angle, float *s, float *c) {
+  float rad = angle * 6.283185307179586f;
+  *s = sinf(rad); *c = cosf(rad);
+}
+float vna_expf(float x) { return expf(x); }
+float vna_logf(float x) { return logf(x); }
+float vna_log10f_x_10(float x) { return 10.0f * log10f(x); }
+float vna_atan2f_deg(float y, float x) { return atan2f(y, x) * (180.0f / 3.14159265358979323846f); }
+float vna_sqrtf(float x) { return sqrtf(x); }
+float vna_cbrtf(float x) { return cbrtf(x); }
+void fft(float array[][2], const uint8_t dir) {
+  (void)dir;
+  g_fft_calls++;
+  for (int i = 0; i < FFT_SIZE; i++) {
+    array[i][0] = 9.0f;
+    array[i][1] = -9.0f;
+  }
+}
+
+void host_wfi_hook(void) {
+  if (wait_count) {
+    if (g_inject_sample) {
+      g_sweep_sample_calls++;
+      const float *src = (g_current_chan == 0) ? g_mock_s11 : g_mock_s21;
+      acc_ref_s = 0.0f;
+      acc_ref_c = 1e6f;
+      acc_samp_c = src[0] * 1e6f;
+      acc_samp_s = src[1] * 1e6f;
+    }
+    wait_count = 0;
+  }
+}
+
+static void reset_shell(void) {
+  shell_stream = (BaseSequentialStream *)&g_host_stream;
+  g_shell_out_len = 0;
+  g_shell_out[0] = '\0';
+}
+
+static void reset_host_state(void) {
+  load_default_properties();
+  reset_shell();
+  reset_sd_mock();
+  reset_lcd_capture();
+  config._vna_mode = 0;
+  config._bandwidth = 0;
+  config._harmonic_freq_threshold = FREQUENCY_THRESHOLD;
+  cal_status = 0;
+  lastsaveid = NO_SAVE_SLOT;
+  sweep_points = 21u;
+  frequency0 = 1000000u;
+  frequency1 = 21000000u;
+  update_frequencies();
+  sweep_mode = 0;
+  keyboard_temp = 0;
+  ui_mode = UI_NORMAL;
+  g_inject_sample = false;
+  g_sweep_sample_calls = 0;
+  g_fft_calls = 0;
+  reset_dsp_accumerator();
+}
+
+static void test_syn22_data_and_snp_domain_time(void) {
+  reset_host_state();
+
+  // NANOVNAH-11: "data" command carries CMD_WAIT_MUTEX and works while paused / after scan
+  char cmd_line[] = "data 0";
+  const VNAShellCommand *scp = VNAShell_parceLine(cmd_line);
+  CHECK(scp != NULL);
+  CHECK((scp->flags & CMD_WAIT_MUTEX) != 0);
+
+  measured[0][0][0] = 0.25f;
+  measured[0][0][1] = -0.5f;
+  cmd_data(shell_nargs - 1, &shell_args[1]);
+  CHECK(strstr(g_shell_out, "0.250000000 -0.500000000") != NULL);
+
+  // NANOVNAH-12: Touchstone export in DOMAIN_TIME captures one untransformed frequency sweep
+  reset_host_state();
+  props_mode = DOMAIN_TIME;
+  g_inject_sample = true;
+  g_mock_s11[0] = 0.25f;  g_mock_s11[1] = -0.5f;
+  g_mock_s21[0] = 0.125f; g_mock_s21[1] = 0.375f;
+  for (uint16_t i = 0; i < sweep_points; i++) {
+    measured[0][i][0] = 99.0f;
+    measured[0][i][1] = -99.0f;
+  }
+  ui_save_file("td", FMT_S1P_FILE);
+  CHECK(g_sweep_sample_calls == sweep_points * 2);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(strstr((const char *)g_sd_buf, "1000000  0.250000000 -0.500000000") != NULL);
+  CHECK(strstr((const char *)g_sd_buf, "99.") == NULL);
+  // Restore time-domain transform afterward so paused LCD doesn't show raw frequency samples
+  CHECK(g_fft_calls > 0);
+  CHECK(fabsf(measured[0][0][0] - 0.25f) > 1.0f);
+  CHECK((redraw_request & REDRAW_PLOT) != 0);
+
+  // Interrupted/partial sweep (p_sweep < sweep_points) also triggers a full sweep before Touchstone save
+  reset_host_state();
+  props_mode = DOMAIN_FREQ;
+  p_sweep = 5;
+  g_inject_sample = true;
+  g_mock_s11[0] = -0.75f; g_mock_s11[1] = 0.25f;
+  g_mock_s21[0] = 0.5f;   g_mock_s21[1] = -0.125f;
+  ui_save_file("part", FMT_S2P_FILE);
+  CHECK(g_sweep_sample_calls == sweep_points * 2);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(strstr((const char *)g_sd_buf, "-0.750000000  0.250000000  0.500000000 -0.125000000") != NULL);
+  CHECK(g_fft_calls == 0);
+}
+
+static void test_syn25_sd_write_and_close_errors(void) {
+  const uint8_t fmts[] = { FMT_S1P_FILE, FMT_S2P_FILE, FMT_BMP_FILE, FMT_TIF_FILE, FMT_CAL_FILE, FMT_BIN_FILE };
+  for (size_t i = 0; i < ARRAY_COUNT(fmts); i++) {
+    // 1) Short write on first f_write (header/payload)
+    reset_host_state();
+    g_sd_short_write_on_call = 0;
+    CHECK(file_opt[fmts[i]].save(fs_file, fmts[i]) != FR_OK);
+
+    // 2) Short write on second f_write (body/row) when multiple writes occur
+    reset_host_state();
+    ui_save_file("fail_sw", fmts[i]);
+    if (g_sd_write_calls > 1) {
+      reset_host_state();
+      g_sd_short_write_on_call = 1;
+      ui_save_file("fail_sw2", fmts[i]);
+      CHECK(strstr(g_msgbox_txt, "Fail write") != NULL);
+    }
+
+    // 3) Full writes + f_close failure must report Fail write
+    reset_host_state();
+    g_sd_close_res = FR_DISK_ERR;
+    ui_save_file("fail_cl", fmts[i]);
+    CHECK(strstr(g_msgbox_txt, "Fail write") != NULL);
+
+    // 4) Write failure + f_close == FR_OK must NOT clobber write error
+    reset_host_state();
+    g_sd_short_write_on_call = 0;
+    g_sd_close_res = FR_OK;
+    ui_save_file("fail_wr", fmts[i]);
+    CHECK(strstr(g_msgbox_txt, "Fail write") != NULL);
+
+    // 5) Happy path reports filename
+    reset_host_state();
+    ui_save_file("goodfile", fmts[i]);
+    CHECK(strstr(g_msgbox_txt, "goodfile") != NULL);
+  }
+}
+
+static int test_chvprintf_lcd_wrap(char *buf, size_t sz, const char *fmt, ...) {
+  (void)sz;
+  g_shell_out_len = 0;
+  g_shell_out[0] = '\0';
+  va_list ap;
+  va_start(ap, fmt);
+  int n = chvprintf_lcd((BaseSequentialStream *)&g_host_stream, fmt, ap);
+  va_end(ap);
+  size_t copy = g_shell_out_len < sz - 1 ? g_shell_out_len : sz - 1;
+  memcpy(buf, g_shell_out, copy);
+  buf[copy] = '\0';
+  reset_shell();
+  return n;
+}
+
+static void test_syn29_digit_separator_isolation(void) {
+  reset_host_state();
+  config._vna_mode = (1u << VNA_MODE_SEPARATOR); // Comma mode enabled
+  CHECK(DIGIT_SEPARATOR == ',');
+
+  // LCD paths MUST honor DIGIT_SEPARATOR (',')
+  char buf[64];
+  plot_printf(buf, sizeof(buf), "%.3f", 1.25);
+  CHECK(strcmp(buf, "1,250") == 0);
+  test_chvprintf_lcd_wrap(buf, sizeof(buf), "%.3f", 1.25);
+  CHECK(strcmp(buf, "1,250") == 0);
+  test_chvprintf_lcd_wrap(buf, sizeof(buf), "%.2F", 1.5);
+  CHECK(strcmp(buf, "1,5") == 0);
+
+  // Shell data command MUST use '.'
+  measured[0][0][0] = 1.25f;
+  measured[0][0][1] = -3.75f;
+  cmd_data(0, NULL);
+  CHECK(strstr(g_shell_out, "1.250000000 -3.750000000") != NULL);
+  CHECK(strchr(g_shell_out, ',') == NULL);
+
+  // Touchstone .s1p and .s2p exports MUST use '.'
+  p_sweep = sweep_points;
+  measured[1][0][0] = 0.5f;
+  measured[1][0][1] = -0.25f;
+  ui_save_file("dot_s1p", FMT_S1P_FILE);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(strstr((const char *)g_sd_buf, "1.250000000 -3.750000000") != NULL);
+  CHECK(strchr((const char *)g_sd_buf, ',') == NULL);
+
+  ui_save_file("dot_s2p", FMT_S2P_FILE);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(strstr((const char *)g_sd_buf, "1.250000000 -3.750000000  0.500000000 -0.250000000") != NULL);
+  CHECK(strchr((const char *)g_sd_buf, ',') == NULL);
+}
+
+static void test_syn26_cal_checksum_and_load_cal(void) {
+  // 1) save_cal computes magic & checksum; load_cal loads cleanly with NULL
+  reset_host_state();
+  sweep_points = 51u;
+  frequency0 = 5000000u;
+  frequency1 = 250000000u;
+  cal_status = CALSTAT_ED | CALSTAT_ER | CALSTAT_ES | CALSTAT_APPLY;
+  current_props.magic = 0;
+  current_props.checksum = 0;
+  CHECK(save_cal(fs_file, FMT_CAL_FILE) == FR_OK);
+  CHECK(current_props.magic == PROPERTIES_MAGIC);
+  CHECK(current_props.checksum == properties_checksum(&current_props));
+
+  properties_t saved_img;
+  CHECK(g_sd_size == sizeof(properties_t));
+  memcpy(&saved_img, g_sd_buf, sizeof(properties_t));
+
+  reset_host_state();
+  sweep_points = 21u;
+  frequency0 = 1111111u;
+  sd_load_bytes(&saved_img, sizeof(saved_img));
+  FILINFO fno = { .fsize = sizeof(properties_t) };
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) == NULL);
+  CHECK(sweep_points == 51u);
+  CHECK(frequency0 == 5000000u);
+  CHECK((cal_status & CALSTAT_APPLY) != 0);
+
+  // 2) Structural errors reject WITHOUT mutating current_props
+  reset_host_state();
+  sweep_points = 33u;
+  frequency0 = 7777777u;
+
+  fno.fsize = sizeof(properties_t) - 1;
+  sd_load_bytes(&saved_img, sizeof(saved_img));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
+  fno.fsize = sizeof(properties_t);
+  properties_t bad = saved_img;
+  bad.magic = 0xDEADBEEFu;
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
+  bad = saved_img;
+  bad._sweep_points = SWEEP_POINTS_MIN - 1;
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
+  bad = saved_img;
+  bad._sweep_points = SWEEP_POINTS_MAX + 1;
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
+  sd_load_bytes(&saved_img, sizeof(saved_img));
+  g_sd_short_read_on_call = 2;
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
+  // 3) CALSTAT_APPLY stripped when incomplete; eterm defaults set when partial APPLY is valid
+  bad = saved_img;
+  bad._cal_status = CALSTAT_APPLY; // missing ED/ER/ES/ET
+  bad.checksum = properties_checksum(&bad);
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) == NULL);
+  CHECK((cal_status & CALSTAT_APPLY) == 0);
+
+  // 4) PROVISIONAL (NANOVNAH-14): structurally valid legacy bad-CRC .cal loads WITH warning
+  bad = saved_img;
+  bad.checksum ^= 0x00000001u;
+  reset_host_state();
+  sd_load_bytes(&bad, sizeof(bad));
+  const char *warn = load_cal(fs_file, &fno, FMT_CAL_FILE);
+  CHECK(warn != NULL && strstr(warn, "CRC") != NULL);
+  CHECK(sweep_points == 51u && frequency0 == 5000000u);
+}
+
+static size_t build_snp_text(char *out, size_t cap, int pts, const char *eol,
+                             bool trailing_eol, bool s2p, bool non_linear) {
+  size_t pos = 0;
+  pos += (size_t)snprintf(out + pos, cap - pos, "# Hz S RI R 50%s! comment%s%s", eol, eol, eol);
+  for (int i = 0; i < pts; i++) {
+    uint32_t f = non_linear ? (1000000u + (uint32_t)(i * i * 10000))
+                            : (1000000u + (uint32_t)i * 1000000u + (uint32_t)(i & 1));
+    const char *le = (i == pts - 1 && !trailing_eol) ? "" : eol;
+    if (s2p)
+      pos += (size_t)snprintf(out + pos, cap - pos, "%u 0.1 -0.2 0.3 -0.4 0 0 0 0%s", f, le);
+    else
+      pos += (size_t)snprintf(out + pos, cap - pos, "%u 0.1 -0.2%s", f, le);
+  }
+  return pos;
+}
+
+static void test_syn27_line_readers_and_snp_validation(void) {
+  FILINFO fno;
+  memset(&fno, 0, sizeof(fno));
+  char snp[8192];
+
+  // 1) All 3 line endings (\r, \n, \r\n) + empty lines + no trailing EOL in load_snp (S1P & S2P)
+  const char *eols[] = { "\r", "\n", "\r\n" };
+  for (size_t e = 0; e < ARRAY_COUNT(eols); e++) {
+    for (int s2p = 0; s2p <= 1; s2p++) {
+      for (int tail = 0; tail <= 1; tail++) {
+        reset_host_state();
+        size_t len = build_snp_text(snp, sizeof(snp), 21, eols[e], tail != 0, s2p != 0, false);
+        sd_load_bytes(snp, len);
+        CHECK(load_snp(fs_file, &fno, s2p ? FMT_S2P_FILE : FMT_S1P_FILE) == NULL);
+        CHECK(sweep_points == 21u);
+        CHECK(frequency0 == 1000000u && frequency1 == 21000000u);
+        CHECK(fabsf(measured[0][20][0] - 0.1f) < 1e-5f);
+        if (s2p)
+          CHECK(fabsf(measured[1][20][0] - 0.3f) < 1e-5f);
+      }
+    }
+  }
+
+  // 2) Non-linear grid, missing fields, malformed tokens reject BEFORE mutating current_props
+  reset_host_state();
+  sweep_points = 45u; frequency0 = 2000000u; frequency1 = 90000000u;
+  size_t nl_len = build_snp_text(snp, sizeof(snp), 21, "\n", true, false, true);
+  sd_load_bytes(snp, nl_len);
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
+  CHECK(sweep_points == 45u && frequency0 == 2000000u && frequency1 == 90000000u);
+
+  const char *bad_s1p = "# Hz S RI R 50\n1000000 0.5\n";
+  sd_load_bytes(bad_s1p, strlen(bad_s1p));
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
+  CHECK(sweep_points == 45u);
+
+  const char *bad_s2p = "# Hz S RI R 50\n1000000 0.1 0.2 0.3\n";
+  sd_load_bytes(bad_s2p, strlen(bad_s2p));
+  CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) != NULL);
+  CHECK(sweep_points == 45u);
+
+  const char *bad_freq = "# Hz S RI R 50\nnotanumber 0.1 0.2\n";
+  sd_load_bytes(bad_freq, strlen(bad_freq));
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
+
+  // 3) load_cmd accepts \n, \r\n, empty lines, and final line without EOL
+  reset_host_state();
+  const char *cmd_script = "\r\n\nsweep 10000000 50000000\n\npower 1";
+  sd_load_bytes(cmd_script, strlen(cmd_script));
+  CHECK(load_cmd(fs_file, &fno, FMT_CMD_FILE) == NULL);
+  CHECK(frequency0 == 10000000u && frequency1 == 50000000u);
+  CHECK(current_props._power == 1u);
+
+  // 4) sd_card_load_config accepts \n, \r\n, empty lines, and final line without EOL
+  reset_host_state();
+  const char *cfg_ini = "sweep 20000000 80000000\n\npower 2";
+  sd_load_bytes(cfg_ini, strlen(cfg_ini));
+  CHECK(sd_card_load_config() == TRUE);
+  CHECK(frequency0 == 20000000u && frequency1 == 80000000u);
+  CHECK(current_props._power == 2u);
+}
+
+static void test_syn43_no_format_string_injection(void) {
+  reset_host_state();
+  ui_message_box("%n%s%x", "%n%p%x", 1);
+  CHECK(g_lcd_printf_calls >= 2);
+  CHECK(g_lcd_unsafe_fmt == 0);
+  CHECK(strcmp(g_msgbox_hdr, "%n%s%x") == 0);
+  CHECK(strcmp(g_msgbox_txt, "%n%p%x") == 0);
+
+  reset_lcd_capture();
+  browser_draw_button(0, "%n%s%x");
+  CHECK(g_lcd_printf_calls == 1);
+  CHECK(g_lcd_unsafe_fmt == 0);
+  CHECK(strcmp(g_last_lcd_text, "%n%s%x") == 0);
+
+  // load_bmp and load_tiff render fno->fname via "%s", never raw fname as format
+  reset_host_state();
+  uint8_t bmp_img[sizeof(bmp_header_v4) + LCD_WIDTH * LCD_HEIGHT * 2];
+  memcpy(bmp_img, bmp_header_v4, sizeof(bmp_header_v4));
+  sd_load_bytes(bmp_img, sizeof(bmp_img));
+  FILINFO fno = { .fsize = sizeof(bmp_img) };
+  snprintf(fno.fname, sizeof(fno.fname), "%%n%%s.bmp");
+  CHECK(load_bmp(fs_file, &fno, FMT_BMP_FILE) == NULL);
+  CHECK(g_lcd_unsafe_fmt == 0);
+  CHECK(strcmp(g_last_lcd_text, "%n%s.bmp") == 0);
+
+  // load_bmp short read rejects instead of returning NULL
+  sd_load_bytes(bmp_img, sizeof(bmp_img));
+  g_sd_short_read_on_call = 5;
+  CHECK(load_bmp(fs_file, &fno, FMT_BMP_FILE) != NULL);
+
+  // load_tiff safe "%s" fname and short-read rejection
+  reset_host_state();
+  CHECK(save_tiff(fs_file, FMT_TIF_FILE) == FR_OK);
+  uint8_t tif_img[sizeof(g_sd_buf)];
+  size_t tif_len = g_sd_size;
+  memcpy(tif_img, g_sd_buf, tif_len);
+  sd_load_bytes(tif_img, tif_len);
+  snprintf(fno.fname, sizeof(fno.fname), "%%n%%s.tif");
+  fno.fsize = (FSIZE_t)tif_len;
+  CHECK(load_tiff(fs_file, &fno, FMT_TIF_FILE) == NULL);
+  CHECK(g_lcd_unsafe_fmt == 0);
+  CHECK(strcmp(g_last_lcd_text, "%n%s.tif") == 0);
+
+  sd_load_bytes(tif_img, tif_len);
+  g_sd_short_read_on_call = 5;
+  CHECK(load_tiff(fs_file, &fno, FMT_TIF_FILE) != NULL);
+}
+
+int main(void) {
+  test_syn22_data_and_snp_domain_time();
+  test_syn25_sd_write_and_close_errors();
+  test_syn29_digit_separator_isolation();
+  test_syn26_cal_checksum_and_load_cal();
+  test_syn27_line_readers_and_snp_validation();
+  test_syn43_no_format_string_injection();
+  printf("test_wi7_save_export_import: all checks passed\n");
+  return 0;
+}

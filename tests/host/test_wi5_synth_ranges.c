@@ -139,10 +139,14 @@ static void set_mock_snp(const char *txt) {
 }
 
 int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) { (void)chp; (void)fmt; (void)ap; return 0; }
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap) { return chvprintf(chp, fmt, ap); }
 int chsnprintf(char *str, size_t size, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); int n = vsnprintf(str, size, fmt, ap); va_end(ap); return n;
 }
 int plot_printf(char *str, int size, const char *fmt, ...) {
+  va_list ap; va_start(ap, fmt); int n = vsnprintf(str, (size_t)size, fmt, ap); va_end(ap); return n;
+}
+int plot_printf_dot(char *str, int size, const char *fmt, ...) {
   va_list ap; va_start(ap, fmt); int n = vsnprintf(str, (size_t)size, fmt, ap); va_end(ap); return n;
 }
 void generate_DSP_Table(int32_t offset) { (void)offset; }
@@ -238,6 +242,7 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
 }
 FRESULT f_write(FIL *fp, const void *b, UINT btw, UINT *bw) { (void)fp; (void)b; (void)btw; if (bw) *bw = 0; return FR_OK; }
 FRESULT f_close(FIL *fp) { (void)fp; return FR_OK; }
+FRESULT f_lseek(FIL *fp, FSIZE_t ofs) { (void)fp; (void)ofs; return FR_OK; }
 FRESULT f_opendir(DIR *dp, const TCHAR *p) { (void)dp; (void)p; return FR_NO_PATH; }
 FRESULT f_closedir(DIR *dp) { (void)dp; return FR_OK; }
 FRESULT f_readdir(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }

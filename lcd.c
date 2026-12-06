@@ -862,7 +862,7 @@ int lcd_printf(int x, int y, const char *fmt, ...) {
   // Performing the print operation using the common code.
   va_list ap;
   va_start(ap, fmt);
-  int retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
+  int retval = chvprintf_lcd((BaseSequentialStream *)(void *)&ps, fmt, ap);
   va_end(ap);
   // Return number of bytes that would have been written.
   return retval;
@@ -880,7 +880,7 @@ int lcd_printfV(int x, int y, const char *fmt, ...) {
   // Performing the print operation using the common code.
   va_list ap;
   va_start(ap, fmt);
-  int retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
+  int retval = chvprintf_lcd((BaseSequentialStream *)(void *)&ps, fmt, ap);
   va_end(ap);
   lcd_set_rotation(DISPLAY_ROTATION_0);
   // Return number of bytes that would have been written.

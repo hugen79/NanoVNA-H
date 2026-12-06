@@ -201,6 +201,10 @@ int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
   return n;
 }
 
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap) {
+  return chvprintf(chp, fmt, ap);
+}
+
 void initI2S(void *buffer, uint16_t count) { (void)buffer; (void)count; }
 void initPal(void) {}
 void i2c_set_timings(uint32_t t) { (void)t; }

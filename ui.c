@@ -524,7 +524,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     ui_draw_button((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2, LCD_HEIGHT/2-40, MESSAGE_BOX_WIDTH, 60, &b);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 10;
     y = LCD_HEIGHT/2-40 + 5;
-    lcd_drawstring(x, y, header);
+    lcd_drawstring(x, y, "%s", header);
     request_to_redraw(REDRAW_AREA);
   }
   if (text) {  // Draw window
@@ -532,7 +532,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     lcd_fill((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2+3, LCD_HEIGHT/2-40+FONT_STR_HEIGHT+8, MESSAGE_BOX_WIDTH-6, 60-FONT_STR_HEIGHT-8-3);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 20;
     y = LCD_HEIGHT/2-40 + FONT_STR_HEIGHT + 8 + 14;
-    lcd_drawstring(x, y, text);
+    lcd_drawstring(x, y, "%s", text);
     request_to_redraw(REDRAW_AREA);
   }
 
@@ -1450,67 +1450,150 @@ static const char s2_file_header[] =
 static const char s2_file_param[] =
   "%u % f % f % f % f 0 0 0 0\r\n";
 
+static FRESULT sd_write_full(FIL *f, const void *buf, UINT len) {
+  UINT written = 0;
+  FRESULT res = f_write(f, buf, len, &written);
+  if (res == FR_OK && written != len)
+    return FR_DISK_ERR;
+  return res;
+}
+
+static FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
+  UINT read = 0;
+  FRESULT res = f_read(f, buf, len, &read);
+  if (res == FR_OK && read != len)
+    return FR_DISK_ERR;
+  return res;
+}
+
 static FILE_SAVE_CALLBACK(save_snp) {
   const char *s_file_format;
+  const char *header;
+  UINT header_len;
   char *buf_8 = (char *)spi_buffer;
   FRESULT res;
-  UINT size;
   // Write SxP file
   if (format == FMT_S1P_FILE){
     s_file_format = s1_file_param;
-    // write sxp header (not write NULL terminate at end)
-    res = f_write(f, s1_file_header, sizeof(s1_file_header)-1, &size);
+    header = s1_file_header;
+    header_len = sizeof(s1_file_header) - 1;
   } else {
     s_file_format = s2_file_param;
-    // Write s2p header (not write NULL terminate at end)
-    res = f_write(f, s2_file_header, sizeof(s2_file_header)-1, &size);
+    header = s2_file_header;
+    header_len = sizeof(s2_file_header) - 1;
   }
-  // Write all points data
+  res = sd_write_full(f, header, header_len);
+  // Write all points data using standard '.' decimal separator
   for (int i = 0; i < sweep_points && res == FR_OK; i++) {
-    size = plot_printf(buf_8, 128, s_file_format, getFrequency(i), measured[0][i][0], measured[0][i][1], measured[1][i][0], measured[1][i][1]);
-    res = f_write(f, buf_8, size, &size);
+    int len = plot_printf_dot(buf_8, 128, s_file_format, getFrequency(i),
+                              measured[0][i][0], measured[0][i][1],
+                              measured[1][i][0], measured[1][i][1]);
+    if (len <= 0 || len >= 128)
+      return FR_INT_ERR;
+    res = sd_write_full(f, buf_8, (UINT)len);
   }
   return res;
+}
+
+static bool is_valid_uint_str(const char *s) {
+  if (*s < '0' || *s > '9')
+    return false;
+  while (*s) {
+    if (*s < '0' || *s > '9')
+      return false;
+    s++;
+  }
+  return true;
+}
+
+static bool is_valid_float_start(const char *s) {
+  return (*s >= '0' && *s <= '9') || *s == '-' || *s == '+' || *s == '.';
+}
+
+static const char *snp_parse_line(char *line, uint8_t format, uint16_t *count,
+                                  freq_t *start, freq_t *stop, freq_t *prev,
+                                  uint32_t *min_step, uint32_t *max_step) {
+  char *args[16];
+  int nargs = parse_line(line, args, 16);
+  if (nargs == 0 || args[0][0] == '#' || args[0][0] == '!')
+    return NULL;
+  int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
+  if (nargs < req_args || !is_valid_uint_str(args[0]))
+    return "Format err";
+  for (int a = 1; a < req_args; a++) {
+    if (!is_valid_float_start(args[a]))
+      return "Format err";
+  }
+  freq_t freq = my_atoui(args[0]);
+  if (*count >= SWEEP_POINTS_MAX || freq > FREQUENCY_MAX)
+    return "Format err";
+  if (*count == 0) {
+    *start = freq;
+  } else {
+    if (freq <= *prev)
+      return "Format err";
+    uint32_t delta = (uint32_t)(freq - *prev);
+    if (*count == 1 || delta < *min_step) *min_step = delta;
+    if (*count == 1 || delta > *max_step) *max_step = delta;
+  }
+  *prev = freq;
+  *stop = freq;
+  measured[0][*count][0] = my_atof(args[1]);
+  measured[0][*count][1] = my_atof(args[2]);
+  if (format == FMT_S2P_FILE) {
+    measured[1][*count][0] = my_atof(args[3]);
+    measured[1][*count][1] = my_atof(args[4]);
+  } else {
+    measured[1][*count][0] = 0.0f;
+    measured[1][*count][1] = 0.0f;
+  }
+  (*count)++;
+  return NULL;
 }
 
 // Support only NanoVNA format: Hz S RI R 50
 static FILE_LOAD_CALLBACK(load_snp) {
   (void)fno;
   UINT size;
+  FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
   char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
   char *line  = buf_8 + buffer_size;
   uint16_t j = 0, i, count = 0;
-  freq_t start = 0, stop = 0, freq;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
+  freq_t start = 0, stop = 0, prev = 0;
+  uint32_t min_step = 0, max_step = 0;
+  const char *err;
+  bool overflow = false;
+  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
-      if (c == '\r') {                                                     // New line (Enter)
+      if (c == '\r' || c == '\n') {                                        // CR, LF, or CRLF
+        if (overflow) return "Format err";
+        if (j == 0) continue;
         line[j] = 0; j = 0;
-        char *args[16];
-        int nargs = parse_line(line, args, 16);                            // Parse line to 16 args
-        if (nargs < 2 || args[0][0] == '#' || args[0][0] == '!') continue; // No data or comment or settings
-        freq = my_atoui(args[0]);                                          // Get frequency
-        if (count >= SWEEP_POINTS_MAX || freq > FREQUENCY_MAX) return "Format err";
-        if (count == 0) start = freq;                                      // For index 0 set as start
-        stop  = freq;                                                      // last set as stop
-        measured[0][count][0] = my_atof(args[1]);
-        measured[0][count][1] = my_atof(args[2]);                          // get S11 data
-        if (format == FMT_S2P_FILE && nargs >= 4) {
-          measured[1][count][0] = my_atof(args[3]);
-          measured[1][count][1] = my_atof(args[4]);                        // get S11 data
-        } else {
-          measured[1][count][0] = 0.0f;
-          measured[1][count][1] = 0.0f;                                    // get S11 data
-        }
-        count++;
+        err = snp_parse_line(line, format, &count, &start, &stop, &prev, &min_step, &max_step);
+        if (err) return err;
       }
       else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
+      else if (j < line_size - 1) line[j++] = (char)c; // Store
+      else overflow = true;
     }
   }
+  if (res != FR_OK || overflow)
+    return "Format err";
+  if (j > 0) {
+    line[j] = 0;
+    err = snp_parse_line(line, format, &count, &start, &stop, &prev, &min_step, &max_step);
+    if (err) return err;
+  }
   if (count < SWEEP_POINTS_MIN)
+    return "Format err";
+  // Validate linear frequency grid before mutating current_props
+  uint32_t avg_step = (uint32_t)((stop - start) / (count - 1));
+  uint32_t tol = avg_step / 100U;
+  if (tol < 2U) tol = 2U;
+  if ((max_step - min_step) > tol)
     return "Format err";
   pause_sweep();
   sweep_mode &= ~SWEEP_SCAN_GRID;
@@ -1575,14 +1658,13 @@ static const uint8_t bmp_header_v4[BMP_H1_SIZE + BMP_V4_SIZE] = {
 // Save bitmap file (use v4 format allow set RGB mask)
 static FILE_SAVE_CALLBACK(save_bmp) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
-  FRESULT res = f_write(f, bmp_header_v4, sizeof(bmp_header_v4), &size); // Write header struct
+  FRESULT res = sd_write_full(f, bmp_header_v4, sizeof(bmp_header_v4)); // Write header struct
   lcd_set_background(LCD_SWEEP_LINE_COLOR);
   for (int y = LCD_HEIGHT-1; y >= 0 && res == FR_OK; y--) {
     lcd_read_memory(0, y, LCD_WIDTH, 1, buf_16);
     swap_bytes(buf_16, LCD_WIDTH);
-    res = f_write(f, buf_16, LCD_WIDTH*sizeof(uint16_t), &size);
+    res = sd_write_full(f, buf_16, LCD_WIDTH*sizeof(uint16_t));
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
   }
   return res;
@@ -1590,16 +1672,16 @@ static FILE_SAVE_CALLBACK(save_bmp) {
 
 static FILE_LOAD_CALLBACK(load_bmp) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer; // prepare buffer
-  FRESULT res = f_read(f, (void *)buf_16, sizeof(bmp_header_v4), &size); // read header
+  FRESULT res = sd_read_full(f, (void *)buf_16, sizeof(bmp_header_v4)); // read header
   if (res != FR_OK || buf_16[9] != LCD_WIDTH || buf_16[11] != LCD_HEIGHT || buf_16[14] != 16) return "Format err";
   for (int y = LCD_HEIGHT-1; y >=0 && res == FR_OK; y--) {
-    res = f_read(f, (void *)buf_16, LCD_WIDTH * sizeof(uint16_t), &size);
+    res = sd_read_full(f, (void *)buf_16, LCD_WIDTH * sizeof(uint16_t));
+    if (res != FR_OK) return "Format err";
     swap_bytes(buf_16, LCD_WIDTH);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 
@@ -1684,10 +1766,9 @@ static const uint8_t tif_header[] = {
 
 static FILE_SAVE_CALLBACK(save_tiff) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
   char *buf_8;
-  FRESULT res = f_write(f, tif_header, sizeof(tif_header), &size); // Write header struct
+  FRESULT res = sd_write_full(f, tif_header, sizeof(tif_header)); // Write header struct
   lcd_set_background(LCD_SWEEP_LINE_COLOR);
   for (int y = 0; y < LCD_HEIGHT && res == FR_OK; y++) {
     // Use 128 bytes offset for RGB888 data
@@ -1702,8 +1783,8 @@ static FILE_SAVE_CALLBACK(save_tiff) {
       buf_8[3*x + 1] = (color>>3) & 0xFC;// if (buf_8[3*x + 1] < 0) buf_8[3*x + 1]+= 3;
       buf_8[3*x + 2] = (color<<3) & 0xF8;// if (buf_8[3*x + 2] < 0) buf_8[3*x + 2]+= 7;
   }
-    size = packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
-    res = f_write(f, buf_16, size, &size);
+    UINT row_size = (UINT)packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
+    res = sd_write_full(f, buf_16, row_size);
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
 }
   return res;
@@ -1711,10 +1792,9 @@ static FILE_SAVE_CALLBACK(save_tiff) {
 
 static FILE_LOAD_CALLBACK(load_tiff) {
   (void)format;
-  UINT size;
   uint8_t *buf_8 = (uint8_t *)spi_buffer; // prepare buffer
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
-  FRESULT res = f_read(f, (void *)buf_16, sizeof(tif_header), &size); // read header
+  FRESULT res = sd_read_full(f, (void *)buf_16, sizeof(tif_header)); // read header
   // Quick check for valid (not parse TIFF, use hardcoded values, for less code size)
   // Check header id, width, height, compression (pass only self saved images)
   if (res != FR_OK ||
@@ -1725,20 +1805,28 @@ static FILE_LOAD_CALLBACK(load_tiff) {
   for (int y = 0; y < LCD_HEIGHT && res == FR_OK; y++) {
     // Unpack RLE compression sequence
     for (int x = 0; x < LCD_WIDTH * 3;) {
-      int8_t data[2]; res = f_read(f, data, 2, &size);  // Read count and value
+      int8_t data[2]; res = sd_read_full(f, data, 2);  // Read count and value
+      if (res != FR_OK) return "Format err";
       int count = data[0];                                    // count
       buf_8[x++] = data[1];                                   // copy first value
       if (count > 0) {                                        // if count > 0 need read additional values
-        res = f_read(f, &buf_8[x], count, &size);
+        if (x + count > LCD_WIDTH * 3) return "Format err";
+        res = sd_read_full(f, &buf_8[x], (UINT)count);
+        if (res != FR_OK) return "Format err";
         x+= count;
-      } else while (count++ < 0) buf_8[x++] = data[1];        // if count < 0 need repeat value -count times
+      } else {
+        while (count++ < 0) {
+          if (x >= LCD_WIDTH * 3) return "Format err";
+          buf_8[x++] = data[1];        // if count < 0 need repeat value -count times
+        }
+      }
     }
     // Convert from RGB888 to RGB565 and copy to screen
     for (int x = 0; x < LCD_WIDTH; x++)
       buf_16[x] = RGB565(buf_8[3 * x + 0], buf_8[3 * x + 1], buf_8[3 * x + 2]);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT,  fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 #endif
@@ -1749,23 +1837,62 @@ static FILE_LOAD_CALLBACK(load_tiff) {
 static FILE_SAVE_CALLBACK(save_cal) {
   (void)format;
   restore_sweep_grid();
-  UINT size;
-  const char *src = (char*)&current_props;
-  const uint32_t total = sizeof(current_props);
-  return f_write(f, src, total, &size);
+  current_props.magic = PROPERTIES_MAGIC;
+  current_props.checksum = properties_checksum(&current_props);
+  return sd_write_full(f, &current_props, sizeof(current_props));
 }
 
 static FILE_LOAD_CALLBACK(load_cal) {
   (void)format;
-  UINT size;
-  uint32_t magic;
-  char *src = (char*)&current_props + sizeof(magic);
-  uint32_t total = sizeof(current_props) - sizeof(magic);
-  // Compare file size and try read magic header, if all OK load it
-  if (fno->fsize != sizeof(current_props) || f_read(f, &magic, sizeof(magic), &size) != FR_OK ||
-      magic != PROPERTIES_MAGIC || f_read(f, src, total, &size) != FR_OK)
-	  return "Format err";
+  if (fno->fsize != sizeof(current_props))
+    return "Format err";
+
+  const uint32_t crc_offset = (uint32_t)offsetof(properties_t, checksum);
+  const uint32_t pts_offset = (uint32_t)offsetof(properties_t, _sweep_points);
+  uint32_t chunk[16];
+  uint32_t calc_crc = 0;
+  uint32_t file_crc = 0;
+  uint16_t points = 0;
+
+  // Pass 1: validate structure and checksum via bounded stack buffer before mutating current_props
+  for (uint32_t offset = 0; offset < sizeof(current_props); ) {
+    uint32_t rem = (uint32_t)sizeof(current_props) - offset;
+    UINT n = rem > sizeof(chunk) ? (UINT)sizeof(chunk) : (UINT)rem;
+    if (sd_read_full(f, chunk, n) != FR_OK)
+      return "Read err";
+    if (offset == 0) {
+      if (chunk[0] != PROPERTIES_MAGIC || pts_offset + sizeof(points) > n)
+        return "Format err";
+      memcpy(&points, (const uint8_t *)chunk + pts_offset, sizeof(points));
+      if (points < SWEEP_POINTS_MIN || points > SWEEP_POINTS_MAX)
+        return "Format err";
+    }
+    if (offset < crc_offset) {
+      uint32_t crc_n = crc_offset - offset;
+      if (crc_n > n) crc_n = n;
+      calc_crc = properties_checksum_step(calc_crc, chunk, crc_n);
+    }
+    if (crc_offset >= offset && crc_offset + sizeof(file_crc) <= offset + n)
+      memcpy(&file_crc, (const uint8_t *)chunk + (crc_offset - offset), sizeof(file_crc));
+    offset += n;
+  }
+
+  // Pass 2: rewind and load into current_props
+  if (f_lseek(f, 0) != FR_OK)
+    return "Read err";
+  if (sd_read_full(f, &current_props, sizeof(current_props)) != FR_OK) {
+    current_props._sweep_points = clamp_sweep_points(current_props._sweep_points);
+    cal_status = 0;
+    return "Read err";
+  }
+  if (!cal_can_apply(cal_status))
+    cal_status &= ~CALSTAT_APPLY;
+  else if (cal_status & CALSTAT_APPLY)
+    cal_eterm_defaults();
   load_properties(NO_SAVE_SLOT);
+  // PROVISIONAL (NANOVNAH-14): accept structurally valid legacy .cal files with bad checksum and warn
+  if (calc_crc != file_crc)
+    return "Bad CRC! Loaded";
   return NULL;
 }
 
@@ -1775,12 +1902,9 @@ static FILE_LOAD_CALLBACK(load_cal) {
 #ifdef __SD_CARD_DUMP_FIRMWARE__
 static FILE_SAVE_CALLBACK(save_bin) {
   (void)format;
-  UINT size;
-//  START_PROFILE
   const char *src = (const char*)FLASH_START_ADDRESS;
   const uint32_t total = FLASH_TOTAL_SIZE;
-  return f_write(f, src, total, &size);
-//  STOP_PROFILE
+  return sd_write_full(f, src, total);
 }
 #endif
 
@@ -1792,21 +1916,30 @@ static FILE_LOAD_CALLBACK(load_cmd) {
   (void)fno;
   (void)format;
   UINT size, i, j = 0;
+  FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
   char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
   char *line  = buf_8 + buffer_size;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
+  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
-      if (c == '\r') {                             // New line (Enter)
+      if (c == '\r' || c == '\n') {                // CR, LF, or CRLF
+        if (j == 0) continue;
         line[j] = 0; j = 0;
         VNAShell_executeCMDLine(line);
       }
       else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
+      else if (j < line_size - 1) line[j++] = (char)c; // Store
     }
-  }return NULL;
+  }
+  if (res != FR_OK)
+    return "Read err";
+  if (j > 0) {
+    line[j] = 0;
+    VNAShell_executeCMDLine(line);
+  }
+  return NULL;
 }
 #endif
 
@@ -1881,16 +2014,21 @@ static void ui_save_file(char *name, uint8_t format) {
   }
   else
     plot_printf(fs_filename, FF_LFN_BUF, "%s.%s", name, file_opt[format].ext);
-  // Create file
-//  systime_t time = chVTGetSystemTimeX();
+  // SYN-22 (NANOVNAH-12): capture untransformed frequency-domain sweep before saving Touchstone
+  bool restore_td = false;
+  if (format == FMT_S1P_FILE || format == FMT_S2P_FILE)
+    restore_td = prepare_touchstone_export();
+
   FRESULT res = ui_create_file(fs_filename);
   if (res == FR_OK) {
-//    systime_t t = chVTGetSystemTimeX();
     res = save(fs_file, format);
-//    lcd_printfV(1, 1, "%d\n", chVTGetSystemTimeX() - t);
-    f_close(fs_file);
-//    time = chVTGetSystemTimeX() - time;
-//    shell_printf("Total time: %dms (write %d byte/sec)\r\n", time/10, total_size*10000/time);
+    FRESULT close_res = f_close(fs_file);
+    if (res == FR_OK)
+      res = close_res;
+  }
+  if (restore_td) {
+    restore_domain_mode();
+    request_to_redraw(REDRAW_PLOT);
   }
   if (keyboard_temp == 1) toggle_sweep();
   ui_message_box("SD CARD SAVE", res == FR_OK ? fs_filename : "  Fail write  ", 2000);
@@ -2706,14 +2844,14 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
 #if _USE_FONT_ != _USE_SMALL_FONT_
     if (menu_button_height < lines * FONT_GET_HEIGHT + 2) {
       lcd_set_font(FONT_SMALL);
-      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, text);
+      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, "%s", text);
   }
     else {
       lcd_set_font(FONT_NORMAL);
-      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
   }
 #else
-    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
 #endif
   }
   // Erase empty buttons
@@ -3315,7 +3453,7 @@ static void draw_text_input(const char *buf) {
   uint16_t x = 14 + FONT_STR_WIDTH(5);
   uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT + NUM_INPUT_HEIGHT)/2;
   lcd_fill(x, y, FONT_STR_WIDTH(20), FONT_GET_HEIGHT);
-  lcd_printf(x, y, buf);
+  lcd_printf(x, y, "%s", buf);
 #else
   int n = 2;
   uint16_t x = 14 + FONT_STR_WIDTH(5);

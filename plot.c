@@ -368,7 +368,7 @@ static int cell_printf(int32_t x, int32_t y, const char *fmt, ...) {
   cellPrintStream ps = {&cell_vmt, x, y};
   // Performing the print operation using the common code.
   va_start(ap, fmt);
-  int retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
+  int retval = chvprintf_lcd((BaseSequentialStream *)(void *)&ps, fmt, ap);
   va_end(ap);
   // Return number of bytes that would have been written.
   return retval;
