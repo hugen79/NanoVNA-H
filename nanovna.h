@@ -360,6 +360,7 @@ inline void delayMilliseconds(uint32_t ms) {_delay_8t(ms*125*STM32_CORE_CLOCK);}
 
 void pause_sweep(void);
 void toggle_sweep(void);
+bool restore_sweep_grid(void);
 int  load_properties(uint32_t id);
 
 #ifdef __USE_BACKUP__
@@ -387,9 +388,10 @@ void remote_touch_set(uint16_t state, int16_t x, int16_t y);
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 #endif
 
-#define SWEEP_ENABLE  0x01
-#define SWEEP_ONCE    0x02
-#define SWEEP_BINARY  0x08
+#define SWEEP_ENABLE    0x01
+#define SWEEP_ONCE      0x02
+#define SWEEP_SCAN_GRID 0x04
+#define SWEEP_BINARY    0x08
 #define SWEEP_REMOTE  0x40
 #define SWEEP_UI_MODE 0x80
 
