@@ -983,7 +983,7 @@ typedef union {
 
 void update_backup_data(void) {
   backup_0 bk = {
-    .points     = sweep_points,
+    .points     = (sweep_mode & SWEEP_SCAN_GRID) ? pre_scan_sweep_points : sweep_points,
     .bw         = config._bandwidth,
     .id         = lastsaveid,
     .leveler    = lever_mode,
