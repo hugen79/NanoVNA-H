@@ -438,7 +438,7 @@ static void analysis_lcseries(void) {
   s21_measure->header = "LC-SERIES";
   // Peak value and it frequency index search
   float ypeak = search_peak_value(&xp, s21pow2, MEASURE_SEARCH_MAX);
-  if (xp == 0) return; // peak not found
+  if (xp == 0 || xp >= sweep_points - 1) return; // peak not found
   // motional resistance, Rm
   s21_measure->r = 2 * config._measure_r * (1.0f / vna_sqrtf(ypeak) - 1.0f);
   if(s21_measure->r < 0) return;
@@ -476,7 +476,7 @@ static void analysis_xtalseries(void) {
   // search S21 min
   uint16_t xp=0;
   search_peak_value(&xp, s21pow2, MEASURE_SEARCH_MIN);
-  if (xp == 0) return;
+  if (xp == 0 || xp >= sweep_points - 1) return;
   set_marker_index(3, xp);
 
   freq_t freq1 = getFrequency(xp);

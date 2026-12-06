@@ -420,7 +420,67 @@ static void test_syn12_search_peak_endpoint(void) {
   CHECK(xp == 4u);
   CHECK(fabsf(ymax - 0.0f) < 1e-6f);
 
-  printf("PASS: SYN-12 search_peak_value sets *xp on endpoint and interior peaks\n");
+  // Caller test A: prepare_series(MEASURE_SERIES_XTAL) with falling |S21| (min at sweep_points - 1)
+  // Must NOT report false Fp = stop frequency and must NOT move marker 3!
+  reset_host_state();
+  set_sweep_points(21);
+  set_sweep_frequency(ST_START, 1000000u);
+  set_sweep_frequency(ST_STOP, 21000000u);
+  for (int i = 0; i < 21; i++) {
+    measured[1][i][0] = 0.9f - 0.04f * (float)i;
+    measured[1][i][1] = 0.0f;
+  }
+  markers[3].enabled = true;
+  markers[3].index = 7;
+  markers[3].frequency = getFrequency(7);
+  markers[0].enabled = true;
+  markers[0].index = 5;
+  s21_measure->freq = 123u;
+  s21_measure->freq1 = 456u;
+  prepare_series(MEASURE_SERIES_XTAL, 0);
+  CHECK(s21_measure->freq == 0u);
+  CHECK(s21_measure->freq1 == 0u);
+  CHECK(markers[3].index == 7);
+  CHECK(markers[0].index == 5);
+
+  // Caller test B: prepare_series(MEASURE_SERIES_LC) with rising |S21| (peak at sweep_points - 1)
+  for (int i = 0; i < 21; i++) {
+    measured[1][i][0] = 0.1f + 0.04f * (float)i;
+    measured[1][i][1] = 0.0f;
+  }
+  prepare_series(MEASURE_SERIES_LC, 0);
+  CHECK(s21_measure->freq == 0u);
+  CHECK(markers[0].index == 5);
+
+  // Caller test C: prepare_filter with max at sweep_points - 1 (>= -50 dB) sets fmax = stop, marker 0 = 20, f_center = 0
+  reset_host_state();
+  set_sweep_points(21);
+  set_sweep_frequency(ST_START, 1000000u);
+  set_sweep_frequency(ST_STOP, 21000000u);
+  for (int i = 0; i < 21; i++) {
+    measured[1][i][0] = 0.1f + 0.045f * (float)i; // ~ -20 dB rising to 0 dB at index 20
+    measured[1][i][1] = 0.0f;
+  }
+  memset(measure_memory, 0, sizeof(measure_memory));
+  markers[0].enabled = true;
+  markers[0].index = 3;
+  prepare_filter(0, 0);
+  CHECK(s21_filter->vmax >= S21_MEASURE_FILTER_THRESHOLD);
+  CHECK(s21_filter->fmax == getFrequency(20));
+  CHECK(markers[0].index == 20);
+  CHECK(s21_filter->f_center == 0.0f);
+
+  // Negative control: without `|| xp >= sweep_points - 1`, falling |S21| sets xp = 20 (!= 0)
+  // which would bypass `if (xp == 0) return;` in analysis_xtalseries/analysis_lcseries.
+  for (int i = 0; i < 21; i++) {
+    measured[1][i][0] = 0.9f - 0.04f * (float)i;
+    measured[1][i][1] = 0.0f;
+  }
+  xp = 0u;
+  search_peak_value(&xp, s21pow2, MEASURE_SEARCH_MIN);
+  CHECK(xp == 20u && xp != 0u);
+
+  printf("PASS: SYN-12 search_peak_value + lcseries/xtalseries/filter caller guards\n");
 }
 
 // -------- Test 3: SYN-13 group-delay aperture & zero-span / 1-pt guard --------
