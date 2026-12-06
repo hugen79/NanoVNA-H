@@ -1979,12 +1979,26 @@ cal_collect(uint16_t type)
 }
 
 void
-cal_done(void)
+cal_eterm_defaults(void)
 {
-  // Set Load/Ed to default if not calculated
   if (!(cal_status & CALSTAT_LOAD))
     eterm_set(ETERM_ED, 0.0, 0.0);
-  // Set Isoln/Ex to default if not measured
+  if (!(cal_status & CALSTAT_ISOLN))
+    eterm_set(ETERM_EX, 0.0, 0.0);
+  if (!(cal_status & CALSTAT_ET))
+    eterm_set(ETERM_ET, 1.0, 0.0);
+  if (!(cal_status & CALSTAT_ER))
+    eterm_set(ETERM_ER, 1.0, 0.0);
+  if (!(cal_status & CALSTAT_ES))
+    eterm_set(ETERM_ES, 0.0, 0.0);
+}
+
+void
+cal_done(void)
+{
+  // Zero uncollected Load/Ed and Isoln/Ex before calculating Es/Er/Et
+  if (!(cal_status & CALSTAT_LOAD))
+    eterm_set(ETERM_ED, 0.0, 0.0);
   if (!(cal_status & CALSTAT_ISOLN))
     eterm_set(ETERM_EX, 0.0, 0.0);
 
@@ -2007,12 +2021,7 @@ cal_done(void)
     eterm_calc_et();
 
   // Set other fields to default if not set
-  if (!(cal_status & CALSTAT_ET))
-    eterm_set(ETERM_ET, 1.0, 0.0);
-  if (!(cal_status & CALSTAT_ER))
-    eterm_set(ETERM_ER, 1.0, 0.0);
-  if (!(cal_status & CALSTAT_ES))
-    eterm_set(ETERM_ES, 0.0, 0.0);
+  cal_eterm_defaults();
 
   if (cal_can_apply(cal_status))
     cal_status|= CALSTAT_APPLY;
@@ -2116,8 +2125,10 @@ VNA_SHELL_FUNCTION(cmd_cal)
       cal_done();
       return;
     case 6:
-      if (cal_can_apply(cal_status))
+      if (cal_can_apply(cal_status)) {
+        cal_eterm_defaults();
         cal_status |= CALSTAT_APPLY;
+      }
       return;
     case 7:
       cal_status &= ~CALSTAT_APPLY;

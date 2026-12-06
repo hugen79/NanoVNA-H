@@ -60,6 +60,12 @@ static inline msg_t streamPut(void *ip, uint8_t b) {
 #include "../../common.c"
 #define CHPRINTF_USE_FLOAT TRUE
 #include "../../chprintf.c"
+static config_t g_host_flash_config;
+static uint8_t  g_host_flash_props[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
+#undef SAVE_CONFIG_ADDR
+#undef SAVE_PROP_CONFIG_ADDR
+#define SAVE_CONFIG_ADDR      ((uintptr_t)&g_host_flash_config)
+#define SAVE_PROP_CONFIG_ADDR ((uintptr_t)g_host_flash_props)
 #include "../../dsp.c"
 #pragma GCC diagnostic ignored "-Wint-to-pointer-cast"
 #include "../../data_storage.c"
@@ -173,7 +179,7 @@ uint32_t rtc_get_tr_bin(void) { return 0; }
 uint32_t rtc_get_dr_bin(void) { return 0; }
 void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
 void flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; }
-void flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { (void)d; (void)s; (void)sz; }
+void flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { memcpy(d, s, sz); }
 
 void vna_fft(float *d, int l, int dir) { (void)d; (void)l; (void)dir; }
 void vna_sincosf(float angle, float *s, float *c) {
@@ -316,6 +322,105 @@ static void test_syn20_cal_validity_and_singular_eterms(void) {
   CHECK((cal_status & CALSTAT_APPLY) == 0);
   run_cmd_cal("done");
   CHECK((cal_status & (CALSTAT_ET | CALSTAT_APPLY)) == (CALSTAT_ET | CALSTAT_APPLY));
+}
+
+static void assert_cal_matches_done(uint16_t term_flag, bool use_ui, bool dirty_open_first) {
+  float ref_s11[21][2], ref_s21[21][2];
+  // 1) Reference path via cal_done()
+  reset_host_state();
+  g_inject_cal_sample = true;
+  if (term_flag == CALSTAT_LOAD) {
+    g_mock_s11[0] = 0.02f; g_mock_s11[1] = -0.01f;
+    run_cmd_cal("load");
+  } else {
+    g_mock_s21[0] = 0.005f; g_mock_s21[1] = 0.002f;
+    run_cmd_cal("isoln");
+  }
+  run_cmd_cal("done");
+  g_mock_s11[0] = 0.4f; g_mock_s11[1] = -0.2f;
+  g_mock_s21[0] = 0.7f; g_mock_s21[1] =  0.1f;
+  sweep(false, SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE | SWEEP_APPLY_CALIBRATION);
+  for (int i = 0; i < sweep_points; i++) {
+    ref_s11[i][0] = measured[0][i][0]; ref_s11[i][1] = measured[0][i][1];
+    ref_s21[i][0] = measured[1][i][0]; ref_s21[i][1] = measured[1][i][1];
+  }
+
+  // 2) Direct APPLY without cal_done (cmd_cal "on" or UI menu_cal_apply_acb)
+  reset_host_state();
+  g_inject_cal_sample = true;
+  memset(cal_data, 0, sizeof(cal_data)); // poison ES/ER/ET with zeros
+  if (dirty_open_first) {
+    g_mock_s11[0] = 0.9f; g_mock_s11[1] = 0.1f;
+    run_cmd_cal("open"); // leaves stale raw OPEN in ETERM_ES
+    run_cmd_cal("reset");
+  }
+  if (term_flag == CALSTAT_LOAD) {
+    g_mock_s11[0] = 0.02f; g_mock_s11[1] = -0.01f;
+    run_cmd_cal("load");
+  } else {
+    g_mock_s21[0] = 0.005f; g_mock_s21[1] = 0.002f;
+    run_cmd_cal("isoln");
+  }
+  if (use_ui)
+    menu_cal_apply_acb(0, NULL);
+  else
+    run_cmd_cal("on");
+  CHECK((cal_status & CALSTAT_APPLY) != 0);
+
+  for (int i = 0; i < sweep_points; i++) {
+    CHECK(cal_data[ETERM_ES][i][0] == 0.0f && cal_data[ETERM_ES][i][1] == 0.0f);
+    CHECK(cal_data[ETERM_ER][i][0] == 1.0f && cal_data[ETERM_ER][i][1] == 0.0f);
+    CHECK(cal_data[ETERM_ET][i][0] == 1.0f && cal_data[ETERM_ET][i][1] == 0.0f);
+    if (term_flag == CALSTAT_LOAD)
+      CHECK(cal_data[ETERM_EX][i][0] == 0.0f && cal_data[ETERM_EX][i][1] == 0.0f);
+    else
+      CHECK(cal_data[ETERM_ED][i][0] == 0.0f && cal_data[ETERM_ED][i][1] == 0.0f);
+  }
+
+  g_mock_s11[0] = 0.4f; g_mock_s11[1] = -0.2f;
+  g_mock_s21[0] = 0.7f; g_mock_s21[1] =  0.1f;
+  sweep(false, SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE | SWEEP_APPLY_CALIBRATION);
+  for (int i = 0; i < sweep_points; i++) {
+    CHECK(isfinite(measured[0][i][0]) && isfinite(measured[0][i][1]));
+    CHECK(isfinite(measured[1][i][0]) && isfinite(measured[1][i][1]));
+    CHECK(fabsf(measured[0][i][0] - ref_s11[i][0]) < 1e-6f);
+    CHECK(fabsf(measured[0][i][1] - ref_s11[i][1]) < 1e-6f);
+    CHECK(fabsf(measured[1][i][0] - ref_s21[i][0]) < 1e-6f && fabsf(measured[1][i][0]) > 0.1f);
+    CHECK(fabsf(measured[1][i][1] - ref_s21[i][1]) < 1e-6f);
+  }
+}
+
+static void test_syn20_load_isoln_apply_and_recall(void) {
+  // Case A: RESET -> LOAD -> APPLY (cmd_cal "on" and UI toggle)
+  assert_cal_matches_done(CALSTAT_LOAD, false, false);
+  assert_cal_matches_done(CALSTAT_LOAD, true,  false);
+  // Case B: RESET -> OPEN (stale raw OPEN in ETERM_ES) -> RESET -> LOAD -> APPLY
+  assert_cal_matches_done(CALSTAT_LOAD, false, true);
+  assert_cal_matches_done(CALSTAT_LOAD, true,  true);
+  // Case C: RESET -> ISOLN -> APPLY (cmd_cal "on" and UI toggle)
+  assert_cal_matches_done(CALSTAT_ISOLN, false, false);
+  assert_cal_matches_done(CALSTAT_ISOLN, true,  false);
+
+  // Case D: caldata_recall() clears CALSTAT_APPLY on invalid raw OPEN|APPLY legacy slot
+  reset_host_state();
+  memset(&g_host_flash_config, 0xFF, sizeof(g_host_flash_config));
+  memset(g_host_flash_props, 0xFF, sizeof(g_host_flash_props));
+  current_props._cal_status = CALSTAT_OPEN | CALSTAT_APPLY;
+  CHECK(caldata_save(0) == 0);
+  checksum_ok = 0;
+  current_props._cal_status = 0;
+  CHECK(caldata_recall(0) == 0);
+  CHECK((cal_status & CALSTAT_APPLY) == 0);
+  CHECK((cal_status & CALSTAT_OPEN) != 0);
+
+  // Valid finished slot retains CALSTAT_APPLY on recall
+  current_props._cal_status = CALSTAT_ED | CALSTAT_ES | CALSTAT_ER | CALSTAT_APPLY;
+  CHECK(caldata_save(1) == 0);
+  checksum_ok = 0;
+  current_props._cal_status = 0;
+  CHECK(caldata_recall(1) == 0);
+  CHECK((cal_status & (CALSTAT_ED | CALSTAT_ES | CALSTAT_ER | CALSTAT_APPLY)) ==
+        (CALSTAT_ED | CALSTAT_ES | CALSTAT_ER | CALSTAT_APPLY));
 }
 
 static void test_syn20_singular_eterms(void) {
@@ -478,6 +583,7 @@ static void test_syn30_plot_and_chprintf_nan(void) {
 
 int main(void) {
   test_syn20_cal_validity_and_singular_eterms();
+  test_syn20_load_isoln_apply_and_recall();
   test_syn20_singular_eterms();
   test_syn21_calculate_gamma();
   test_syn30_plot_and_chprintf_nan();

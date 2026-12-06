@@ -337,6 +337,7 @@ static inline bool cal_can_apply(uint16_t status) {
 
 void cal_collect(uint16_t type);
 void cal_done(void);
+void cal_eterm_defaults(void);
 
 #define MAX_FREQ_TYPE 5
 enum stimulus_type {

@@ -116,6 +116,8 @@ int caldata_recall(uint32_t id) {
   lastsaveid = id;
   // duplicated saved data onto sram to be able to modify marker/trace
   memcpy(&current_props, src, sizeof(properties_t));
+  if (!cal_can_apply(cal_status))
+    cal_status &= ~CALSTAT_APPLY;
   sweep_mode &= ~SWEEP_SCAN_GRID;
   return 0;
 }
