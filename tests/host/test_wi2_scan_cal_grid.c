@@ -207,6 +207,9 @@ float vna_expf(float x) { return expf(x); }
 float vna_logf(float x) { return logf(x); }
 float vna_atan2f(float y, float x) { return atan2f(y, x); }
 float vna_modff(float x, float *iptr) { return modff(x, iptr); }
+float vna_cbrtf(float x) { return cbrtf(x); }
+void fft(float array[][2], const uint8_t dir) { (void)array; (void)dir; }
+uint16_t plot_get_measure_channels(void) { return 0; }
 void shell_restore_console(void) {}
 void host_wfi_hook(void) {
   if (wait_count)
@@ -310,9 +313,9 @@ static void test_syn04_cal_interpolate_oob(void) {
   for (int i = 0; i < 101; i++) {
     cal_data[ETERM_ED][i][0] = 1000.0f + (float)i;
     cal_data[ETERM_ED][i][1] = 0.0f;
-    // Canary in the adjacent ETERM_ER[0] slot (what row 101 of ETERM_ED aliases).
-    cal_data[ETERM_ER][i][0] = (i == 0) ? 999999.0f : 1.0f;
-    cal_data[ETERM_ER][i][1] = 0.0f;
+    // Canary in the adjacent ETERM_ES[0] slot (what row 101 of ETERM_ED aliases).
+    cal_data[ETERM_ES][i][0] = (i == 0) ? 999999.0f : 1.0f;
+    cal_data[ETERM_ES][i][1] = 0.0f;
   }
 
   float c_data[CAL_TYPE_COUNT][2];
@@ -435,6 +438,11 @@ static void test_syn02_scan_cal_grid_restore(void) {
   run_cmd_scan(4, s2);
   CHECK(sweep_points == 21u);
   CHECK(pre_scan_sweep_points == 101u);
+
+  // update_backup_data() while scan grid is installed must persist pre-scan 101, not 21
+  host_rtc.BKP0R = 0u;
+  update_backup_data();
+  CHECK((host_rtc.BKP0R & 0x1FFu) == 101u);
 
   // Exit A: cmd_resume
   cmd_resume(0, NULL);
