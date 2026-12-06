@@ -1495,14 +1495,24 @@ static FILE_SAVE_CALLBACK(save_snp) {
   return res;
 }
 
-static bool is_valid_uint_str(const char *s) {
+static bool parse_snp_freq(const char *s, freq_t *out) {
   if (*s < '0' || *s > '9')
     return false;
-  while (*s) {
-    if (*s < '0' || *s > '9')
+  uint32_t val = 0;
+  while (*s >= '0' && *s <= '9') {
+    uint32_t d = (uint32_t)(*s++ - '0');
+    if (val > (FREQUENCY_MAX - d) / 10U)
       return false;
-    s++;
+    val = val * 10U + d;
   }
+  if (*s == '.') {
+    s++;
+    while (*s >= '0' && *s <= '9')
+      s++;
+  }
+  if (*s != '\0')
+    return false;
+  *out = val;
   return true;
 }
 
@@ -1510,69 +1520,80 @@ static bool is_valid_float_start(const char *s) {
   return (*s >= '0' && *s <= '9') || *s == '-' || *s == '+' || *s == '.';
 }
 
-static const char *snp_parse_line(char *line, uint8_t format, uint16_t *count,
-                                  freq_t *start, freq_t *stop, freq_t *prev,
-                                  uint32_t *min_step, uint32_t *max_step) {
+static const char *snp_parse_line(char *line, uint8_t format, bool write_measured,
+                                  uint16_t *count, freq_t *start, freq_t *stop,
+                                  freq_t *prev, uint32_t *min_step, uint32_t *max_step) {
   char *args[16];
   int nargs = parse_line(line, args, 16);
   if (nargs == 0 || args[0][0] == '#' || args[0][0] == '!')
     return NULL;
   int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
-  if (nargs < req_args || !is_valid_uint_str(args[0]))
+  freq_t freq = 0;
+  if (nargs < req_args || !parse_snp_freq(args[0], &freq))
     return "Format err";
   for (int a = 1; a < req_args; a++) {
     if (!is_valid_float_start(args[a]))
       return "Format err";
   }
-  freq_t freq = my_atoui(args[0]);
-  if (*count >= SWEEP_POINTS_MAX || freq > FREQUENCY_MAX)
+  if (*count >= SWEEP_POINTS_MAX)
     return "Format err";
-  if (*count == 0) {
-    *start = freq;
+  if (!write_measured) {
+    if (*count == 0) {
+      *start = freq;
+    } else {
+      if (freq <= *prev)
+        return "Format err";
+      uint32_t delta = (uint32_t)(freq - *prev);
+      if (*count == 1 || delta < *min_step) *min_step = delta;
+      if (*count == 1 || delta > *max_step) *max_step = delta;
+    }
+    *prev = freq;
+    *stop = freq;
   } else {
-    if (freq <= *prev)
-      return "Format err";
-    uint32_t delta = (uint32_t)(freq - *prev);
-    if (*count == 1 || delta < *min_step) *min_step = delta;
-    if (*count == 1 || delta > *max_step) *max_step = delta;
-  }
-  *prev = freq;
-  *stop = freq;
-  measured[0][*count][0] = my_atof(args[1]);
-  measured[0][*count][1] = my_atof(args[2]);
-  if (format == FMT_S2P_FILE) {
-    measured[1][*count][0] = my_atof(args[3]);
-    measured[1][*count][1] = my_atof(args[4]);
-  } else {
-    measured[1][*count][0] = 0.0f;
-    measured[1][*count][1] = 0.0f;
+    measured[0][*count][0] = my_atof(args[1]);
+    measured[0][*count][1] = my_atof(args[2]);
+    if (format == FMT_S2P_FILE) {
+      measured[1][*count][0] = my_atof(args[3]);
+      measured[1][*count][1] = my_atof(args[4]);
+    } else {
+      measured[1][*count][0] = 0.0f;
+      measured[1][*count][1] = 0.0f;
+    }
   }
   (*count)++;
   return NULL;
 }
 
-// Support only NanoVNA format: Hz S RI R 50
-static FILE_LOAD_CALLBACK(load_snp) {
-  (void)fno;
+static bool is_comment_line(const char *s) {
+  while (*s == ' ' || *s == '\t')
+    s++;
+  return *s == '#' || *s == '!';
+}
+
+static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured,
+                                   uint16_t *count, freq_t *start, freq_t *stop,
+                                   freq_t *prev, uint32_t *min_step, uint32_t *max_step) {
   UINT size;
   FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
+  char *buf_8 = (char *)spi_buffer; // must be greater than buffer_size + line_size
   char *line  = buf_8 + buffer_size;
-  uint16_t j = 0, i, count = 0;
-  freq_t start = 0, stop = 0, prev = 0;
-  uint32_t min_step = 0, max_step = 0;
+  uint16_t j = 0, i;
   const char *err;
   bool overflow = false;
+  *count = 0;
   while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
       if (c == '\r' || c == '\n') {                                        // CR, LF, or CRLF
-        if (overflow) return "Format err";
-        if (j == 0) continue;
+        if (j == 0) { overflow = false; continue; }
         line[j] = 0; j = 0;
-        err = snp_parse_line(line, format, &count, &start, &stop, &prev, &min_step, &max_step);
+        bool was_overflow = overflow;
+        overflow = false;
+        if (was_overflow && !is_comment_line(line))
+          return "Format err";
+        err = snp_parse_line(line, format, write_measured, count, start, stop, prev, min_step, max_step);
         if (err) return err;
       }
       else if (c < 0x20) continue;                 // Others (skip)
@@ -1580,21 +1601,39 @@ static FILE_LOAD_CALLBACK(load_snp) {
       else overflow = true;
     }
   }
-  if (res != FR_OK || overflow)
-    return "Format err";
+  if (res != FR_OK)
+    return "Read err";
   if (j > 0) {
     line[j] = 0;
-    err = snp_parse_line(line, format, &count, &start, &stop, &prev, &min_step, &max_step);
+    if (overflow && !is_comment_line(line))
+      return "Format err";
+    err = snp_parse_line(line, format, write_measured, count, start, stop, prev, min_step, max_step);
     if (err) return err;
   }
+  return NULL;
+}
+
+// Support only NanoVNA format: Hz S RI R 50
+static FILE_LOAD_CALLBACK(load_snp) {
+  (void)fno;
+  uint16_t count = 0;
+  freq_t start = 0, stop = 0, prev = 0;
+  uint32_t min_step = 0, max_step = 0;
+  // Pass 1: validate file syntax, point count, monotonicity, and linear frequency grid without mutating measured[]
+  const char *err = snp_stream_file(f, format, false, &count, &start, &stop, &prev, &min_step, &max_step);
+  if (err) return err;
   if (count < SWEEP_POINTS_MIN)
     return "Format err";
-  // Validate linear frequency grid before mutating current_props
   uint32_t avg_step = (uint32_t)((stop - start) / (count - 1));
   uint32_t tol = avg_step / 100U;
   if (tol < 2U) tol = 2U;
   if ((max_step - min_step) > tol)
     return "Format err";
+  // Pass 2: rewind and populate measured[]
+  if (f_lseek(f, 0) != FR_OK)
+    return "Read err";
+  err = snp_stream_file(f, format, true, &count, &start, &stop, &prev, &min_step, &max_step);
+  if (err) return err;
   pause_sweep();
   sweep_mode &= ~SWEEP_SCAN_GRID;
   current_props._electrical_delay[0] = 0.0f; // Reset delays
@@ -1602,6 +1641,7 @@ static FILE_LOAD_CALLBACK(load_snp) {
   current_props._sweep_points = count;
   set_sweep_frequency(ST_START, start);
   set_sweep_frequency(ST_STOP, stop);
+  mark_sweep_complete();
   request_to_redraw(REDRAW_PLOT);
   return NULL;
 }
@@ -1842,30 +1882,66 @@ static FILE_SAVE_CALLBACK(save_cal) {
   return sd_write_full(f, &current_props, sizeof(current_props));
 }
 
+static void sanitize_loaded_props(void) {
+  if (current_props._current_trace < TRACE_INVALID || current_props._current_trace >= TRACES_MAX)
+    current_props._current_trace = TRACE_INVALID;
+  if (current_props._active_marker < MARKER_INVALID || current_props._active_marker >= MARKERS_MAX)
+    current_props._active_marker = MARKER_INVALID;
+  if (current_props._previous_marker < MARKER_INVALID || current_props._previous_marker >= MARKERS_MAX)
+    current_props._previous_marker = MARKER_INVALID;
+  if (current_props._measure >= MEASURE_END)
+    current_props._measure = MEASURE_NONE;
+  for (int t = 0; t < TRACES_MAX; t++) {
+    if (current_props._trace[t].type >= MAX_TRACE_TYPE) {
+      current_props._trace[t].type = TRC_LOGMAG;
+      current_props._trace[t].enabled = 0;
+    }
+    if (current_props._trace[t].channel > 1)
+      current_props._trace[t].channel = 0;
+    if (current_props._trace[t].smith_format >= MS_END)
+      current_props._trace[t].smith_format = MS_LIN;
+  }
+  for (int m = 0; m < MARKERS_MAX; m++) {
+    if (current_props._markers[m].index >= current_props._sweep_points)
+      current_props._markers[m].index = current_props._sweep_points - 1;
+  }
+}
+
 static FILE_LOAD_CALLBACK(load_cal) {
   (void)format;
   if (fno->fsize != sizeof(current_props))
     return "Format err";
 
-  const uint32_t crc_offset = (uint32_t)offsetof(properties_t, checksum);
-  const uint32_t pts_offset = (uint32_t)offsetof(properties_t, _sweep_points);
+  const uint32_t crc_offset  = (uint32_t)offsetof(properties_t, checksum);
+  const uint32_t pts_offset  = (uint32_t)offsetof(properties_t, _sweep_points);
+  const uint32_t cpts_offset = (uint32_t)offsetof(properties_t, _cal_sweep_points);
   uint32_t chunk[16];
   uint32_t calc_crc = 0;
   uint32_t file_crc = 0;
   uint16_t points = 0;
+  uint16_t cal_points = 0;
+  bool pts_ok = false;
+  bool cpts_ok = false;
 
-  // Pass 1: validate structure and checksum via bounded stack buffer before mutating current_props
+  // Pass 1: validate structure, sweep/cal point counts, and checksum before mutating current_props
   for (uint32_t offset = 0; offset < sizeof(current_props); ) {
     uint32_t rem = (uint32_t)sizeof(current_props) - offset;
     UINT n = rem > sizeof(chunk) ? (UINT)sizeof(chunk) : (UINT)rem;
     if (sd_read_full(f, chunk, n) != FR_OK)
       return "Read err";
-    if (offset == 0) {
-      if (chunk[0] != PROPERTIES_MAGIC || pts_offset + sizeof(points) > n)
-        return "Format err";
-      memcpy(&points, (const uint8_t *)chunk + pts_offset, sizeof(points));
+    if (offset == 0 && chunk[0] != PROPERTIES_MAGIC)
+      return "Format err";
+    if (pts_offset >= offset && pts_offset + sizeof(points) <= offset + n) {
+      memcpy(&points, (const uint8_t *)chunk + (pts_offset - offset), sizeof(points));
       if (points < SWEEP_POINTS_MIN || points > SWEEP_POINTS_MAX)
         return "Format err";
+      pts_ok = true;
+    }
+    if (cpts_offset >= offset && cpts_offset + sizeof(cal_points) <= offset + n) {
+      memcpy(&cal_points, (const uint8_t *)chunk + (cpts_offset - offset), sizeof(cal_points));
+      if (cal_points < SWEEP_POINTS_MIN || cal_points > SWEEP_POINTS_MAX)
+        return "Format err";
+      cpts_ok = true;
     }
     if (offset < crc_offset) {
       uint32_t crc_n = crc_offset - offset;
@@ -1876,15 +1952,19 @@ static FILE_LOAD_CALLBACK(load_cal) {
       memcpy(&file_crc, (const uint8_t *)chunk + (crc_offset - offset), sizeof(file_crc));
     offset += n;
   }
+  if (!pts_ok || !cpts_ok)
+    return "Format err";
 
   // Pass 2: rewind and load into current_props
   if (f_lseek(f, 0) != FR_OK)
     return "Read err";
   if (sd_read_full(f, &current_props, sizeof(current_props)) != FR_OK) {
     current_props._sweep_points = clamp_sweep_points(current_props._sweep_points);
+    current_props._cal_sweep_points = clamp_sweep_points(current_props._cal_sweep_points);
     cal_status = 0;
     return "Read err";
   }
+  sanitize_loaded_props();
   if (!cal_can_apply(cal_status))
     cal_status &= ~CALSTAT_APPLY;
   else if (cal_status & CALSTAT_APPLY)
@@ -2307,7 +2387,7 @@ const menuitem_t menu_transform[] = {
   { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_STEP,    "LOW PASS\nSTEP",     menu_transform_filter_acb },
   { MT_ADV_CALLBACK, TD_FUNC_BANDPASS,        "BANDPASS",           menu_transform_filter_acb },
   { MT_ADV_CALLBACK, 0,                       "WINDOW\n " R_LINK_COLOR "%s", menu_transform_window_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2474,7 +2554,7 @@ const menuitem_t menu_measure_lc[] = {
 const menuitem_t menu_measure_cable[] = {
   { MT_ADV_CALLBACK, MEASURE_NONE,        "OFF",                menu_measure_acb },
   { MT_ADV_CALLBACK, MEASURE_S11_CABLE,   "CABLE\n (S11)",      menu_measure_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_ADV_CALLBACK, KM_ACTUAL_CABLE_LEN, "CABLE LENGTH",       menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
@@ -2679,7 +2759,7 @@ const menuitem_t menu_config[] = {
 #endif
   { MT_CALLBACK,    MENU_CONFIG_VERSION, "VERSION",       menu_config_cb },
 #ifdef __LCD_BRIGHTNESS__
-  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%%%", menu_brightness_acb },
+  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%", menu_brightness_acb },
 #endif
 #ifdef __USE_RTC__
   { MT_SUBMENU,                       0, "DATE/TIME",     menu_rtc },
@@ -2810,6 +2890,7 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
     button_t button;
     button.fg = LCD_MENU_TEXT_COLOR;
     button.icon = BUTTON_ICON_NONE;
+    button.p1.text = NULL;
     // focus only in MENU mode but not in KEYPAD mode
     if (ui_mode == UI_MENU && i == selection){
       button.bg = LCD_MENU_ACTIVE_COLOR;
@@ -2826,7 +2907,7 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
       if (m->reference) ((menuaction_acb_t)m->reference)(m->data, &button);
       // Apply custom text, from button label and
       if (button.label[0] == 0)
-        plot_printf(button.label, sizeof(button.label), m->label, button.p1.u);
+        plot_printf(button.label, sizeof(button.label), m->label, button.p1.text);
       text = button.label;
 }
     else

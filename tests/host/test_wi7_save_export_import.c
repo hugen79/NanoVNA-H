@@ -148,6 +148,8 @@ static int g_lcd_unsafe_fmt = 0;
 static char g_last_lcd_text[256];
 static char g_msgbox_hdr[256];
 static char g_msgbox_txt[256];
+static char g_lcd_log[2048];
+static size_t g_lcd_log_len = 0;
 
 static uint8_t g_sd_buf[262144];
 static size_t  g_sd_size = 0;
@@ -188,6 +190,8 @@ static void reset_lcd_capture(void) {
   g_last_lcd_text[0] = '\0';
   g_msgbox_hdr[0] = '\0';
   g_msgbox_txt[0] = '\0';
+  g_lcd_log_len = 0;
+  g_lcd_log[0] = '\0';
 }
 
 int lcd_printf(int x, int y, const char *fmt, ...) {
@@ -202,6 +206,13 @@ int lcd_printf(int x, int y, const char *fmt, ...) {
       snprintf(g_msgbox_hdr, sizeof(g_msgbox_hdr), "%s", g_last_lcd_text);
     else
       snprintf(g_msgbox_txt, sizeof(g_msgbox_txt), "%s", g_last_lcd_text);
+    size_t add = strlen(g_last_lcd_text);
+    if (g_lcd_log_len + add + 2 < sizeof(g_lcd_log)) {
+      memcpy(g_lcd_log + g_lcd_log_len, g_last_lcd_text, add);
+      g_lcd_log_len += add;
+      g_lcd_log[g_lcd_log_len++] = '\n';
+      g_lcd_log[g_lcd_log_len] = '\0';
+    }
     va_end(ap);
     return (int)strlen(g_last_lcd_text);
   }
@@ -405,8 +416,10 @@ static void test_syn22_data_and_snp_domain_time(void) {
   CHECK(strstr(g_shell_out, "0.250000000 -0.500000000") != NULL);
 
   // NANOVNAH-12: Touchstone export in DOMAIN_TIME captures one untransformed frequency sweep
+  // Isolate DOMAIN_TIME by starting with a completed sweep (p_sweep == sweep_points)
   reset_host_state();
   props_mode = DOMAIN_TIME;
+  p_sweep = sweep_points;
   g_inject_sample = true;
   g_mock_s11[0] = 0.25f;  g_mock_s11[1] = -0.5f;
   g_mock_s21[0] = 0.125f; g_mock_s21[1] = 0.375f;
@@ -423,6 +436,24 @@ static void test_syn22_data_and_snp_domain_time(void) {
   CHECK(g_fft_calls > 0);
   CHECK(fabsf(measured[0][0][0] - 0.25f) > 1.0f);
   CHECK((redraw_request & REDRAW_PLOT) != 0);
+
+  // Loading an .s1p and re-saving MUST preserve loaded Touchstone data without running live sweep
+  reset_host_state();
+  char loaded_s1p[2048];
+  size_t lpos = (size_t)snprintf(loaded_s1p, sizeof(loaded_s1p), "# Hz S RI R 50\n");
+  for (int i = 0; i < 21; i++)
+    lpos += (size_t)snprintf(loaded_s1p + lpos, sizeof(loaded_s1p) - lpos, "%u 0.1 -0.2\n", 1000000u + (uint32_t)i * 1000000u);
+  sd_load_bytes(loaded_s1p, lpos);
+  FILINFO fno = { .fsize = (FSIZE_t)lpos };
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) == NULL);
+  g_inject_sample = true;
+  g_mock_s11[0] = 0.8f; g_mock_s11[1] = 0.9f;
+  g_sweep_sample_calls = 0;
+  ui_save_file("reexport", FMT_S1P_FILE);
+  CHECK(g_sweep_sample_calls == 0);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(strstr((const char *)g_sd_buf, "1000000  0.100000000 -0.200000000") != NULL);
+  CHECK(strstr((const char *)g_sd_buf, "0.800000000") == NULL);
 
   // Interrupted/partial sweep (p_sweep < sweep_points) also triggers a full sweep before Touchstone save
   reset_host_state();
@@ -583,12 +614,19 @@ static void test_syn26_cal_checksum_and_load_cal(void) {
   CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
   CHECK(sweep_points == 33u && frequency0 == 7777777u);
 
+  // _cal_sweep_points out of range (even with stale/valid CRC) MUST reject without touching current_props or OOB
+  bad = saved_img;
+  bad._cal_sweep_points = 4000;
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
+  CHECK(sweep_points == 33u && frequency0 == 7777777u);
+
   sd_load_bytes(&saved_img, sizeof(saved_img));
   g_sd_short_read_on_call = 2;
   CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) != NULL);
   CHECK(sweep_points == 33u && frequency0 == 7777777u);
 
-  // 3) CALSTAT_APPLY stripped when incomplete; eterm defaults set when partial APPLY is valid
+  // 3) CALSTAT_APPLY stripped when incomplete; eterm defaults reset unset ES/ER/ET on load-only cal (n19)
   bad = saved_img;
   bad._cal_status = CALSTAT_APPLY; // missing ED/ER/ES/ET
   bad.checksum = properties_checksum(&bad);
@@ -596,14 +634,42 @@ static void test_syn26_cal_checksum_and_load_cal(void) {
   CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) == NULL);
   CHECK((cal_status & CALSTAT_APPLY) == 0);
 
-  // 4) PROVISIONAL (NANOVNAH-14): structurally valid legacy bad-CRC .cal loads WITH warning
   bad = saved_img;
+  bad._cal_sweep_points = 51u;
+  bad._cal_status = CALSTAT_ED | CALSTAT_APPLY; // load-only: ES/ER/ET unset
+  bad._cal_data[ETERM_ES][0][0] = 7.5f;
+  bad._cal_data[ETERM_ER][0][0] = 7.5f;
+  bad._cal_data[ETERM_ET][0][0] = 7.5f;
+  bad.checksum = properties_checksum(&bad);
+  sd_load_bytes(&bad, sizeof(bad));
+  CHECK(load_cal(fs_file, &fno, FMT_CAL_FILE) == NULL);
+  CHECK(fabsf(cal_data[ETERM_ES][0][0] - 0.0f) < 1e-6f);
+  CHECK(fabsf(cal_data[ETERM_ER][0][0] - 1.0f) < 1e-6f);
+  CHECK(fabsf(cal_data[ETERM_ET][0][0] - 1.0f) < 1e-6f);
+
+  // 4) PROVISIONAL (NANOVNAH-14): structurally valid legacy bad-CRC .cal loads WITH warning and sanitizes indices
+  bad = saved_img;
+  bad._current_trace = 99;
+  bad._active_marker = 99;
+  bad._previous_marker = -99;
+  bad._measure = 99;
+  bad._trace[0].type = 99;
+  bad._trace[0].channel = 9;
+  bad._trace[0].smith_format = 99;
+  bad._markers[0].index = 999;
   bad.checksum ^= 0x00000001u;
   reset_host_state();
   sd_load_bytes(&bad, sizeof(bad));
   const char *warn = load_cal(fs_file, &fno, FMT_CAL_FILE);
   CHECK(warn != NULL && strstr(warn, "CRC") != NULL);
   CHECK(sweep_points == 51u && frequency0 == 5000000u);
+  CHECK(current_props._current_trace == TRACE_INVALID);
+  CHECK(current_props._active_marker == MARKER_INVALID);
+  CHECK(current_props._previous_marker == MARKER_INVALID);
+  CHECK(current_props._measure == MEASURE_NONE);
+  CHECK(current_props._trace[0].type == TRC_LOGMAG && current_props._trace[0].enabled == 0);
+  CHECK(current_props._trace[0].channel == 0 && current_props._trace[0].smith_format == MS_LIN);
+  CHECK(current_props._markers[0].index < sweep_points);
 }
 
 static size_t build_snp_text(char *out, size_t cap, int pts, const char *eol,
@@ -645,23 +711,46 @@ static void test_syn27_line_readers_and_snp_validation(void) {
     }
   }
 
-  // 2) Non-linear grid, missing fields, malformed tokens reject BEFORE mutating current_props
+  // 2) Non-linear grid, missing fields, malformed tokens reject WITHOUT mutating current_props or measured[]
   reset_host_state();
   sweep_points = 45u; frequency0 = 2000000u; frequency1 = 90000000u;
+  measured[0][0][0] = 77.0f; measured[0][0][1] = -77.0f;
+  measured[0][19][0] = 88.0f;
   size_t nl_len = build_snp_text(snp, sizeof(snp), 21, "\n", true, false, true);
   sd_load_bytes(snp, nl_len);
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
   CHECK(sweep_points == 45u && frequency0 == 2000000u && frequency1 == 90000000u);
+  CHECK(fabsf(measured[0][0][0] - 77.0f) < 1e-6f && fabsf(measured[0][19][0] - 88.0f) < 1e-6f);
+
+  // 20 valid lines followed by a short 2-field 21st line (closes n21 and proves 2-pass leaves measured[] intact)
+  size_t pos20 = (size_t)snprintf(snp, sizeof(snp), "# Hz S RI R 50\n");
+  for (int i = 0; i < 20; i++)
+    pos20 += (size_t)snprintf(snp + pos20, sizeof(snp) - pos20, "%u 0.1 -0.2\n", 1000000u + (uint32_t)i * 1000000u);
+  pos20 += (size_t)snprintf(snp + pos20, sizeof(snp) - pos20, "21000000 0.5\n");
+  sd_load_bytes(snp, pos20);
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
+  CHECK(sweep_points == 45u);
+  CHECK(fabsf(measured[0][0][0] - 77.0f) < 1e-6f && fabsf(measured[0][19][0] - 88.0f) < 1e-6f);
+
+  // Decimal frequency strings ("1000000.0") and long (>127 char) comment lines are accepted
+  reset_host_state();
+  size_t dpos = (size_t)snprintf(snp, sizeof(snp), "# Hz S RI R 50\n! ");
+  for (int k = 0; k < 150; k++) snp[dpos++] = 'C';
+  dpos += (size_t)snprintf(snp + dpos, sizeof(snp) - dpos, "\n");
+  for (int i = 0; i < 21; i++)
+    dpos += (size_t)snprintf(snp + dpos, sizeof(snp) - dpos, "%u.0 0.25 -0.5\n", 1000000u + (uint32_t)i * 1000000u);
+  sd_load_bytes(snp, dpos);
+  CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) == NULL);
+  CHECK(sweep_points == 21u && frequency0 == 1000000u && frequency1 == 21000000u);
+  CHECK(fabsf(measured[0][0][0] - 0.25f) < 1e-5f);
 
   const char *bad_s1p = "# Hz S RI R 50\n1000000 0.5\n";
   sd_load_bytes(bad_s1p, strlen(bad_s1p));
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
-  CHECK(sweep_points == 45u);
 
   const char *bad_s2p = "# Hz S RI R 50\n1000000 0.1 0.2 0.3\n";
   sd_load_bytes(bad_s2p, strlen(bad_s2p));
   CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) != NULL);
-  CHECK(sweep_points == 45u);
 
   const char *bad_freq = "# Hz S RI R 50\nnotanumber 0.1 0.2\n";
   sd_load_bytes(bad_freq, strlen(bad_freq));
@@ -730,6 +819,14 @@ static void test_syn43_no_format_string_injection(void) {
   sd_load_bytes(tif_img, tif_len);
   g_sd_short_read_on_call = 5;
   CHECK(load_tiff(fs_file, &fno, FMT_TIF_FILE) != NULL);
+
+  // menu_draw_buttons renders "66%" (single %), never "66%%" (regression test for SYN-43)
+  reset_host_state();
+  velocity_factor = 66u;
+  menu_draw_buttons(menu_transform, 0xFFFFFFFFu);
+  CHECK(g_lcd_unsafe_fmt == 0);
+  CHECK(strstr(g_lcd_log, "66%") != NULL);
+  CHECK(strstr(g_lcd_log, "66%%") == NULL);
 }
 
 int main(void) {

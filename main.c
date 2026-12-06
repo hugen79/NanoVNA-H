@@ -329,6 +329,12 @@ restore_domain_mode(void)
     transform_domain(get_sweep_mask());
 }
 
+void
+mark_sweep_complete(void)
+{
+  p_sweep = sweep_points;
+}
+
 //
 //  Optimized Kaiser window functions for transform domain
 //

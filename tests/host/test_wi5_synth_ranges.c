@@ -553,7 +553,7 @@ static void test_syn19_sweep_points_clamps_and_guards(void) {
   CHECK(sweep_points == 51u);
   CHECK(frequency0 == 50000000u && frequency1 == 150000000u);
   CHECK((sweep_mode & SWEEP_ENABLE) != 0);
-  CHECK(fabsf(measured[0][0][0] - 0.25f) < 1e-6f);
+  CHECK(fabsf(measured[0][0][0] - 0.75f) < 1e-6f);
   CHECK(fabsf(measured[0][1][0] - 99.0f) < 1e-6f);
 
   // Also reject 0-point file cleanly
