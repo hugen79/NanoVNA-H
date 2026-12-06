@@ -1505,21 +1505,16 @@ static FILE_LOAD_CALLBACK(load_snp) {
       else if (j < line_size) line[j++] = (char)c; // Store
     }
   }
-  if (count != 0) { // Points count not zero, so apply data to traces
-    pause_sweep();
-    sweep_mode &= ~SWEEP_SCAN_GRID;
-    current_props._electrical_delay[0] = 0.0f; // Reset delays
-    current_props._electrical_delay[1] = 0.0f; // Reset delays
-    while (count < SWEEP_POINTS_MIN) {
-      measured[0][count][0] = measured[0][count][1] = 0.0f;
-      measured[1][count][0] = measured[1][count][1] = 0.0f;
-      count++;
-    }
-    current_props._sweep_points = clamp_sweep_points(count);
-    set_sweep_frequency(ST_START, start);
-    set_sweep_frequency(ST_STOP, stop);
-    request_to_redraw(REDRAW_PLOT);
-  }
+  if (count < SWEEP_POINTS_MIN)
+    return "Format err";
+  pause_sweep();
+  sweep_mode &= ~SWEEP_SCAN_GRID;
+  current_props._electrical_delay[0] = 0.0f; // Reset delays
+  current_props._electrical_delay[1] = 0.0f; // Reset delays
+  current_props._sweep_points = count;
+  set_sweep_frequency(ST_START, start);
+  set_sweep_frequency(ST_STOP, stop);
+  request_to_redraw(REDRAW_PLOT);
   return NULL;
 }
 
