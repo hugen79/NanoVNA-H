@@ -3127,6 +3127,7 @@ void shell_reset_console(void){
   // Reset I/O queue over Serial
   qResetI(&SD1.oqueue);
   qResetI(&SD1.iqueue);
+  osalOsRescheduleS();
   osalSysUnlock();
   // Prepare I/O for shell_stream
   PREPARE_STREAM;
