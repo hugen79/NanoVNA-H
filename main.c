@@ -3347,6 +3347,12 @@ static void VNAShell_executeLine(char *line)
     if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode & SWEEP_UI_MODE) &&
         (!(sweep_mode & SWEEP_UI_BUSY) || (cmd_flag & CMD_RUN_IN_UI_ANYTIME)))
       cmd_flag &= ~CMD_WAIT_MUTEX;
+    if ((cmd_flag & CMD_WAIT_MUTEX) && (sweep_mode & SWEEP_UI_BUSY)) {
+      // Never park the sole shell thread while Thread1 holds SWEEP_UI_BUSY (e.g. load_cmd msg 0),
+      // or touch/release could never arrive to unblock Thread1.
+      shell_printf("err: busy" VNA_SHELL_NEWLINE_STR);
+      return;
+    }
     // Break current sweep operation
     if (scp->flags & CMD_BREAK_SWEEP) operation_requested|=OP_CONSOLE;
     // Add function for run on sweep end or on break sweep

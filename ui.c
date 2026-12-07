@@ -400,7 +400,9 @@ static void touch_prepare_sense(void) {
 static volatile uint8_t touch_remote = REMOTE_NONE;
 void remote_touch_set(uint16_t state, int16_t x, int16_t y) {
   osalSysLock();
-  if (state == REMOTE_RELEASE && touch_remote == REMOTE_PRESS && last_touch_status == 0) {
+  if (state == REMOTE_RELEASE &&
+      (touch_remote == REMOTE_PRESS || touch_remote == REMOTE_TAP) &&
+      last_touch_status == 0) {
     touch_remote = REMOTE_TAP;
   } else {
     touch_remote = (uint8_t)state;

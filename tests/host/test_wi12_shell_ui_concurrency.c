@@ -118,6 +118,8 @@ static size_t g_dir_pos = 0;
 static int g_hw_touch_stat = 0;
 static int g_touch_poll_count = 0;
 static int g_release_on_poll = -1;
+static int g_msg0_wait_stage = 0;
+static int g_msg0_dismiss_calls = 0;
 
 void osalSysLock(void) { g_sys_lock_depth++; }
 void osalSysUnlock(void) { CHECK(g_sys_lock_depth > 0); g_sys_lock_depth--; }
@@ -147,6 +149,35 @@ void chThdSleepMilliseconds(uint32_t ms) {
     char usb_cmd[32];
     strcpy(usb_cmd, "version");
     VNAShell_executeLine(usb_cmd);
+    g_current_thread = &host_thread_ui;
+  }
+  if (g_msg0_wait_stage == 1 && ms == 50 && g_current_thread == &host_thread_ui) {
+    g_msg0_wait_stage = 2;
+    g_current_thread = &host_thread_shell;
+    CHECK((sweep_mode & (SWEEP_UI_MODE | SWEEP_UI_BUSY)) == (SWEEP_UI_MODE | SWEEP_UI_BUSY));
+    const char *cmds[] = {"capture", "sd_list", "cal"};
+    for (size_t i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
+      g_shell_out_len = 0;
+      g_shell_out[0] = '\0';
+      char buf[32];
+      strcpy(buf, cmds[i]);
+      VNAShell_executeLine(buf);
+      CHECK(strcmp(g_shell_out, "err: busy\r\n") == 0);
+      CHECK(g_enqueue_calls == 0);
+      CHECK(shell_function == NULL);
+    }
+    g_current_thread = &host_thread_ui;
+  } else if (g_msg0_wait_stage == 2 && ms == 50 && g_current_thread == &host_thread_ui) {
+    g_msg0_wait_stage = 3;
+    g_msg0_dismiss_calls++;
+    g_current_thread = &host_thread_shell;
+    char tcmd[32], rcmd[16];
+    strcpy(tcmd, "touch 160 120");
+    strcpy(rcmd, "release");
+    VNAShell_executeLine(tcmd);
+    VNAShell_executeLine(rcmd);
+    CHECK(g_enqueue_calls == 0);
+    CHECK(touch_remote == REMOTE_TAP);
     g_current_thread = &host_thread_ui;
   }
 }
@@ -257,10 +288,9 @@ FRESULT f_close(FIL *fp) { (void)fp; g_sd_busy_at_close = sweep_mode & SWEEP_UI_
 FRESULT f_opendir(DIR *dp, const TCHAR *p) { (void)dp; (void)p; g_dir_pos = 0; g_sd_busy_at_opendir = sweep_mode & SWEEP_UI_BUSY; return g_opendir_res; }
 FRESULT f_closedir(DIR *dp) { (void)dp; g_sd_busy_at_closedir = sweep_mode & SWEEP_UI_BUSY; return FR_OK; }
 FRESULT f_readdir(DIR *dp, FILINFO *fno) {
-  (void)dp;
   if (g_dir_pos == 0 && fno) {
     g_dir_pos = 1;
-    strcpy(fno->fname, "TEST.S1P");
+    snprintf(fno->fname, sizeof(fno->fname), "TEST.%s", (dp && dp->pat) ? dp->pat : "S1P");
     fno->fattrib = 0;
     fno->fsize = 100;
     return FR_OK;
@@ -353,6 +383,10 @@ static void reset_wi12_state(void) {
   g_hw_touch_stat = 0;
   g_touch_poll_count = 0;
   g_release_on_poll = -1;
+  g_msg0_wait_stage = 0;
+  g_msg0_dismiss_calls = 0;
+  host_gpioa.IDR = 0;
+  last_button = 0;
   touch_remote = REMOTE_NONE;
   last_touch_status = 0;
   last_touch_x = 0;
@@ -425,21 +459,33 @@ static void test_shell_stream_and_args_concurrency(void) {
 static void test_ui_busy_mutex_and_sd_hooks(void) {
   reset_wi12_state();
 
-  // 1. CMD_RUN_IN_UI routing: when SWEEP_UI_BUSY is clear, SPI/SD commands run immediately; when set, they enqueue
-  const char *gated_cmds[] = {"capture", "sd_list", "sd_read X", "sd_delete X", "recall 0", "refresh on", "freq 1000000", "sweep 1000000 2000000"};
+  // 1. During SWEEP_UI_BUSY, gated commands return "err: busy" immediately without parking shell_thread
+  const char *gated_cmds[] = {"capture", "sd_list", "sd_read X", "sd_delete X", "recall 0", "refresh on", "freq 1000000", "sweep 1000000 2000000", "cal"};
   for (size_t i = 0; i < sizeof(gated_cmds) / sizeof(gated_cmds[0]); i++) {
     char buf[64];
     strcpy(buf, gated_cmds[i]);
-    g_enqueue_calls = 0;
-    sweep_mode = SWEEP_ENABLE | SWEEP_UI_MODE;
-    // Note: use VNAShell_parceLine + check flags directly so we don't execute real HW loops on freq/sweep/capture
     const VNAShellCommand *scp = VNAShell_parceLine(buf);
-    CHECK(scp != NULL && (scp->flags & CMD_RUN_IN_UI) && !(scp->flags & CMD_RUN_IN_UI_ANYTIME));
-    // Verify VNAShell_executeLine enqueues when SWEEP_UI_BUSY is set
+    CHECK(scp != NULL && (scp->flags & CMD_WAIT_MUTEX) && !(scp->flags & CMD_RUN_IN_UI_ANYTIME));
+    g_enqueue_calls = 0;
+    shell_function = NULL;
+    g_shell_out_len = 0;
+    g_shell_out[0] = '\0';
     sweep_mode = SWEEP_ENABLE | SWEEP_UI_MODE | SWEEP_UI_BUSY;
     strcpy(buf, gated_cmds[i]);
     VNAShell_executeLine(buf);
+    CHECK(g_enqueue_calls == 0);
+    CHECK(shell_function == NULL);
+    CHECK(strcmp(g_shell_out, "err: busy\r\n") == 0);
+  }
+  // Outside SWEEP_UI_MODE/SWEEP_UI_BUSY, CMD_WAIT_MUTEX commands still enqueue normally
+  {
+    char cal_buf[16];
+    strcpy(cal_buf, "cal");
+    g_enqueue_calls = 0;
+    sweep_mode = SWEEP_ENABLE;
+    VNAShell_executeLine(cal_buf);
     CHECK(g_enqueue_calls == 1);
+    shell_function = NULL;
   }
 
   // Anti-deadlock invariant: touch, release, pause, resume, time remain unblocked during SWEEP_UI_MODE | SWEEP_UI_BUSY
@@ -453,7 +499,7 @@ static void test_ui_busy_mutex_and_sd_hooks(void) {
     CHECK(g_enqueue_calls == 0);
   }
 
-  // 2. ui_save_file sets SWEEP_UI_BUSY across sweep+FatFs and clears before ui_message_box
+  // 2. ui_save_file sets SWEEP_UI_BUSY across sweep+FatFs (rejecting concurrent capture with "err: busy") and clears before ui_message_box
   reset_wi12_state();
   sweep_mode = SWEEP_UI_MODE;
   props_mode = DOMAIN_TIME;
@@ -462,7 +508,8 @@ static void test_ui_busy_mutex_and_sd_hooks(void) {
   ui_save_file("OUT", FMT_S1P_FILE);
   CHECK(g_sweep_busy_at_sample != 0);
   CHECK(g_sd_busy_at_mount != 0 && g_sd_busy_at_write != 0 && g_sd_busy_at_close != 0);
-  CHECK(g_enqueue_calls == 1);      // concurrent capture was forced onto shell_function mutex queue!
+  CHECK(g_enqueue_calls == 0 && shell_function == NULL);
+  CHECK(strcmp(g_shell_out, "err: busy\r\n") == 0);
   CHECK(g_lcd_busy_at_msg == 0);    // SWEEP_UI_BUSY cleared BEFORE ui_message_box
   CHECK((sweep_mode & SWEEP_UI_BUSY) == 0);
 
@@ -514,6 +561,7 @@ static void test_remote_touch_concurrency(void) {
   reset_wi12_state();
   remote_touch_set(REMOTE_PRESS, 275, 44);
   remote_touch_set(REMOTE_RELEASE, 200, 200); // release happens before Thread1 polls touch!
+  remote_touch_set(REMOTE_RELEASE, 10, 10);   // Opus N6: duplicate release preserves REMOTE_TAP & press coords!
   CHECK(touch_remote == REMOTE_TAP);
   CHECK(touch_check() == EVT_TOUCH_PRESSED);
   tx = -1; ty = -1;
@@ -525,10 +573,26 @@ static void test_remote_touch_concurrency(void) {
   printf("PASS: WI-12 remote_touch_set preserves fast taps and never clobbers pending presses\n");
 }
 
+static void test_load_cmd_msg0_unblocked_by_remote_touch(void) {
+  reset_wi12_state();
+  sweep_mode = SWEEP_ENABLE | SWEEP_UI_MODE;
+  g_sd_text = "msg 0 TapToContinue Step\nedelay s21 33\n";
+  g_current_thread = &host_thread_ui;
+  ui_mode_browser(FMT_CMD_FILE);
+  CHECK((sweep_mode & SWEEP_UI_BUSY) == 0);
+  g_msg0_wait_stage = 1;
+  browser_open_file(0);
+  CHECK(g_msg0_wait_stage == 3 && g_msg0_dismiss_calls == 1);
+  CHECK(fabsf(current_props._electrical_delay[1] - 33e-12f) < 1e-18f);
+  CHECK((sweep_mode & SWEEP_UI_BUSY) == 0);
+  printf("PASS: WI-12 load_cmd msg 0 rejects capture/sd_list/cal with err: busy and unblocks on remote touch\n");
+}
+
 int main(void) {
   test_shell_stream_and_args_concurrency();
   test_ui_busy_mutex_and_sd_hooks();
   test_remote_touch_concurrency();
+  test_load_cmd_msg0_unblocked_by_remote_touch();
   printf("test_wi12_shell_ui_concurrency: all checks passed\n");
   return 0;
 }
