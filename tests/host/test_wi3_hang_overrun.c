@@ -274,6 +274,7 @@ void draw_all(void) {
   }
 }
 void request_to_redraw(uint16_t mask) { redraw_request |= (uint8_t)mask; g_redraw_mask_acc |= mask; }
+void request_battery_redraw(void) {}
 void request_to_draw_cells_behind_menu(void) {}
 void request_to_draw_marker(uint16_t idx) { (void)idx; }
 void redraw_marker(int8_t marker) { (void)marker; }

@@ -1737,10 +1737,15 @@ static void draw_cal_status(void) {
 #define BATTERY_TOP_LEVEL       4100
 #define BATTERY_BOTTOM_LEVEL    3300
 #define BATTERY_WARNING_LEVEL   3400
+static int16_t last_vbat = 0;
+
 static void draw_battery_status(void) {
   int16_t vbat = adc_vbat_read();
-  if (vbat <= 0)
+  if (vbat <= 0) {
+    last_vbat = 0;
     return;
+  }
+  last_vbat = vbat;
   uint8_t string_buf[24];
   // Set battery color
   lcd_set_colors(vbat < BATTERY_WARNING_LEVEL ? LCD_LOW_BAT_COLOR : LCD_NORMAL_BAT_COLOR, LCD_BG_COLOR);
@@ -1796,9 +1801,17 @@ void draw_all(void) {
     draw_frequencies();
   if (redraw_request & REDRAW_CAL_STATUS)
     draw_cal_status();
-  if (redraw_request & REDRAW_BATTERY)
+  if (redraw_request & (REDRAW_BATTERY | REDRAW_CLRSCR))
     draw_battery_status();
   redraw_request = 0;
+}
+
+void request_battery_redraw(void) {
+  int16_t vbat = adc_vbat_read();
+  if (vbat <= 0)
+    last_vbat = 0;
+  else if (vbat != last_vbat)
+    request_to_redraw(REDRAW_BATTERY);
 }
 
 //**************************************************************************************
