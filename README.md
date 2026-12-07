@@ -19,13 +19,13 @@ NanoVNA-H4 `TARGET = F303`
 
 It is recommended to compile with `gcc-arm-none-eabi-8-2018-q4-major` (`gcc-arm-none-eabi` 8), as other compiler versions may produce oversized binaries or build errors.
 
-This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The unpinned/upstream `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
+This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The pinned `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and fails to compile; it is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
 
 ```
 $ 7z x ChibiOS.7z
 ```
 
-If you keep the extracted `ChibiOS` directory elsewhere (or want out-of-tree build artifacts), pass `CHIBIOS=/path/to/ChibiOS` and `BUILDDIR=/path/to/build` to `make`.
+If `7z` is unavailable, `python3 -m py7zr x ChibiOS.7z` works as a fallback. If you keep the extracted `ChibiOS` directory elsewhere (or want out-of-tree build artifacts), pass `CHIBIOS=/path/to/ChibiOS` and `BUILDDIR=/path/to/build` to `make`.
 
 
 
@@ -48,13 +48,13 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
 $ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
 $ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util p7zip-full
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 ```
 
 ```
 $ 7z x ChibiOS.7z
-$ make TARGET=F072    # NanoVNA-H  -> build/H.bin
-$ make TARGET=F303    # NanoVNA-H4 -> build/H4.bin
+$ make TARGET=F072                    # NanoVNA-H  -> build/H.bin
+$ make clean && make TARGET=F303      # NanoVNA-H4 -> build/H4.bin (or pass BUILDDIR=build-f303 to keep both)
 ```
 
 To run the host regression test suite:
@@ -142,7 +142,7 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
 $ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
 $ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util p7zip-full
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 
 ```
 
@@ -157,10 +157,12 @@ $ 7z x ChibiOS.7z
 
 ## [](https://github.com/ttrftech/NanoVNA#build)Build
 
-Run `make` in the repository root (`TARGET=F072` for NanoVNA-H -> `build/H.bin`, `TARGET=F303` for NanoVNA-H4 -> `build/H4.bin`):
+Run `make` in the repository root (`TARGET=F072` for NanoVNA-H -> `build/H.bin`, `TARGET=F303` for NanoVNA-H4 -> `build/H4.bin`). Run `make clean` before switching `TARGET` (or pass a separate `BUILDDIR=...`):
 
 ```
 $ make TARGET=F072
+# Clean before building a different target into the default build/ directory:
+$ make clean && make TARGET=F303
 
 ```
 
