@@ -292,6 +292,10 @@ else
   include $(RULESPATH)/rules.mk
 endif
 
+# Optimize cold UI/storage/FatFs/LCD/hardware/formatting code for size while keeping hot RF/DSP/sweep/plot paths at -O2
+COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o)
+$(COLD_OBJS): COPT += -Os
+
 flash: $(BUILDDIR)/$(PROJECT).bin
 	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BUILDDIR)/$(PROJECT).bin
 
