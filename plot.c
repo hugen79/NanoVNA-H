@@ -1652,6 +1652,10 @@ void redraw_marker(int8_t marker) {
   draw_all();
 }
 
+static __attribute__((noinline)) void draw_freq_label(int xpos, char lm, const char *lbl, uint16_t st) {
+  lcd_printf(xpos, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm, lbl, get_sweep_frequency(st));
+}
+
 static void draw_frequencies(void) {
   char lm0 = lever_mode == LM_FREQ_0 ? S_SARROW[0] : ' ';
   char lm1 = lever_mode == LM_FREQ_1 ? S_SARROW[0] : ' ';
@@ -1662,13 +1666,13 @@ static void draw_frequencies(void) {
   // Prepare text for frequency string
   if ((props_mode & DOMAIN_MODE) == DOMAIN_FREQ) {
     if (FREQ_IS_CW()) {
-      lcd_printf(FREQUENCIES_XPOS1, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm0, "CW", get_sweep_frequency(ST_CW));
+      draw_freq_label(FREQUENCIES_XPOS1, lm0, "CW", ST_CW);
     } else if (FREQ_IS_STARTSTOP()) {
-      lcd_printf(FREQUENCIES_XPOS1, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm0, "START", get_sweep_frequency(ST_START));
-      lcd_printf(FREQUENCIES_XPOS2, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm1,  "STOP", get_sweep_frequency(ST_STOP));
+      draw_freq_label(FREQUENCIES_XPOS1, lm0, "START", ST_START);
+      draw_freq_label(FREQUENCIES_XPOS2, lm1, "STOP",  ST_STOP);
     } else if (FREQ_IS_CENTERSPAN()) {
-      lcd_printf(FREQUENCIES_XPOS1, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm0,"CENTER", get_sweep_frequency(ST_CENTER));
-      lcd_printf(FREQUENCIES_XPOS2, FREQUENCIES_YPOS, "%c%s %15q" S_Hz, lm1,  "SPAN", get_sweep_frequency(ST_SPAN));
+      draw_freq_label(FREQUENCIES_XPOS1, lm0, "CENTER", ST_CENTER);
+      draw_freq_label(FREQUENCIES_XPOS2, lm1, "SPAN",   ST_SPAN);
     }
   } else {
     lcd_printf(FREQUENCIES_XPOS1, FREQUENCIES_YPOS, "START 0" S_SECOND "    VF = %d%%", velocity_factor);

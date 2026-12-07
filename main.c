@@ -131,7 +131,7 @@ float measured[2][SWEEP_POINTS_MAX][2];
 #define VERSION "1.2.50"
 
 // Version text, displayed in Config->Version menu, also send by info command
-const char *info_about[]={
+const char *const info_about[]={
   "Board: " BOARD_NAME,
   "2019-2026 Copyright NanoVNA.com",
   "based on  @DiSlord @edy555 ... source",
@@ -577,12 +577,17 @@ VNA_SHELL_FUNCTION(cmd_reset)
   NVIC_SystemReset();
 }
 
+static void shell_usage_current(const char *usage, uint32_t current)
+{
+  shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
+               "current: %u" VNA_SHELL_NEWLINE_STR, usage, current);
+}
+
 #ifdef __USE_SMOOTH__
 VNA_SHELL_FUNCTION(cmd_smooth)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "smooth {0-8}", smooth_factor);
+    shell_usage_current("smooth {0-8}", smooth_factor);
     return;
   }
   set_smooth_factor(my_atoui(argv[0]));
@@ -656,8 +661,7 @@ VNA_SHELL_FUNCTION(cmd_config) {
 VNA_SHELL_FUNCTION(cmd_offset)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "offset {frequency offset(Hz)}", IF_OFFSET);
+    shell_usage_current("offset {frequency offset(Hz)}", IF_OFFSET);
     return;
   }
   si5351_set_frequency_offset(my_atoi(argv[0]));
@@ -736,8 +740,7 @@ usage:
 VNA_SHELL_FUNCTION(cmd_dac)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "dac {value(0-4095)}", config._dac_value);
+    shell_usage_current("dac {value(0-4095)}", config._dac_value);
     return;
   }
   dac_setvalue_ch2(my_atoui(argv[0])&0xFFF);
@@ -748,8 +751,7 @@ VNA_SHELL_FUNCTION(cmd_threshold)
 {
   uint32_t value;
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
+    shell_usage_current("threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
     return;
   }
   value = clamp_harmonic_threshold(my_atoui(argv[0]));
@@ -1533,8 +1535,7 @@ VNA_SHELL_FUNCTION(cmd_scan_bin)
 VNA_SHELL_FUNCTION(cmd_tcxo)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "tcxo {TCXO frequency(Hz)}", config._xtal_freq);
+    shell_usage_current("tcxo {TCXO frequency(Hz)}", config._xtal_freq);
     return;
   }
   si5351_set_tcxo(my_atoui(argv[0]));
@@ -2500,19 +2501,22 @@ VNA_SHELL_FUNCTION(cmd_transform)
   }
   //                                         0   1       2    3        4       5      6       7
   static const char cmd_transform_list[] = "on|off|impulse|step|bandpass|minimum|normal|maximum";
+  static const struct { uint8_t mask, val; } tr_modes[] = {
+    { TD_FUNC,   TD_FUNC_LOWPASS_IMPULSE },
+    { TD_FUNC,   TD_FUNC_LOWPASS_STEP },
+    { TD_FUNC,   TD_FUNC_BANDPASS },
+    { TD_WINDOW, TD_WINDOW_MINIMUM },
+    { TD_WINDOW, TD_WINDOW_NORMAL },
+    { TD_WINDOW, TD_WINDOW_MAXIMUM },
+  };
   for (i = 0; i < argc; i++) {
-    switch (get_str_index(argv[i], cmd_transform_list)) {
-      case 0: set_domain_mode(DOMAIN_TIME); break;
-      case 1: set_domain_mode(DOMAIN_FREQ); break;
-      case 2: set_timedomain_func(TD_FUNC_LOWPASS_IMPULSE); break;
-      case 3: set_timedomain_func(TD_FUNC_LOWPASS_STEP); break;
-      case 4: set_timedomain_func(TD_FUNC_BANDPASS); break;
-      case 5: set_timedomain_window(TD_WINDOW_MINIMUM); break;
-      case 6: set_timedomain_window(TD_WINDOW_NORMAL); break;
-      case 7: set_timedomain_window(TD_WINDOW_MAXIMUM); break;
-      default:
-        goto usage;
-    }
+    int idx = get_str_index(argv[i], cmd_transform_list);
+    if (idx < 0)
+      goto usage;
+    if (idx < 2)
+      set_domain_mode(idx == 0 ? DOMAIN_TIME : DOMAIN_FREQ);
+    else
+      props_mode = (props_mode & ~tr_modes[idx - 2].mask) | tr_modes[idx - 2].val;
   }
   return;
 usage:
