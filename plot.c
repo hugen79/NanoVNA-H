@@ -1431,6 +1431,7 @@ static void draw_cell(int x0, int y0) {
   cell_buffer = lcd_get_cell_buffer();
 
   // Clear buffer ("0 : height" lines)
+  _Static_assert(__alignof__(spi_buffer) >= 4, "spi_buffer must be 4-byte aligned for uint32_t cell clear");
 #if CELLWIDTH%8 != 0
 #error "CELLWIDTH % 8 should be == 0 for speed, or need rewrite cell cleanup"
 #endif
