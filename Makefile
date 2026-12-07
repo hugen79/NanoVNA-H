@@ -296,6 +296,15 @@ endif
 COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o)
 $(COLD_OBJS): COPT += -Os
 
+# Fail the build if spi_buffer slips off 4-byte alignment under -Os or future linker changes
+POST_MAKE_ALL_RULE_HOOK: $(BUILDDIR)/$(PROJECT).elf
+	@addr=$$($(TRGT)nm "$(BUILDDIR)/$(PROJECT).elf" | awk '$$3 == "spi_buffer" { print $$1; exit }'); \
+	test -n "$$addr" || { echo "ERROR: spi_buffer missing from $(BUILDDIR)/$(PROJECT).elf" >&2; exit 1; }; \
+	last=$${addr#$${addr%?}}; \
+	case "$$last" in 0|4|8|c|C) ;; *) \
+	  echo "ERROR: spi_buffer in $(BUILDDIR)/$(PROJECT).elf at 0x$$addr is not 4-byte aligned" >&2; exit 1 ;; \
+	esac
+
 flash: $(BUILDDIR)/$(PROJECT).bin
 	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BUILDDIR)/$(PROJECT).bin
 

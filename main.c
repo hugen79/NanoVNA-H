@@ -473,6 +473,7 @@ transform_domain(uint16_t ch_mask)
   for (int ch = 0; ch < 2; ch++,ch_mask>>=1) {
     if ((ch_mask&1)==0) continue;
     // Prepare data in tmp buffer (use spi_buffer), apply window function and constant correction factor
+    _Static_assert(__alignof__(spi_buffer) >= 4, "spi_buffer must be 4-byte aligned for float cast");
     float* tmp  = (float*)spi_buffer;
     float *data = measured[ch][0];
     for (i = 0; i < sweep_points; i++) {

@@ -1280,7 +1280,8 @@ enum {
 extern pixel_t foreground_color;
 extern pixel_t background_color;
 
-extern pixel_t spi_buffer[SPI_BUFFER_SIZE];
+extern pixel_t spi_buffer[SPI_BUFFER_SIZE] __attribute__((aligned(4)));
+_Static_assert(__alignof__(spi_buffer) >= 4, "spi_buffer must be 4-byte aligned");
 
 typedef struct {
   uint8_t transparent : 1;
