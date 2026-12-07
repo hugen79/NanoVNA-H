@@ -554,6 +554,28 @@ static void test_caldata_and_config_save_and_readback_corruption(void) {
   CHECK(config_save() == -1);
 }
 
+static void test_ram_mutation_during_flash_program_fails(void) {
+  /* Mutate RAM payload during first half-word write after checksum computation:
+     flash matches RAM (memcmp passes), but stored flash checksum is invalid. */
+  reset_all(true);
+  CHECK(caldata_save(1) == 0);
+  CHECK(lastsaveid == 1);
+  CHECK((checksum_ok & (1U << 1)) != 0);
+
+  g_flash_sim.prog_ops = 0;
+  g_flash_sim.corrupt_on_prog_op = 1;
+  g_flash_sim.corrupt_ptr = (volatile uint16_t *)&current_props._markers[0].index;
+  CHECK(caldata_save(1) == -1);
+  CHECK((checksum_ok & (1U << 1)) == 0);
+  CHECK(get_properties(1) == NULL);
+  CHECK(lastsaveid == NO_SAVE_SLOT);
+
+  reset_all(true);
+  g_flash_sim.corrupt_on_prog_op = 1;
+  g_flash_sim.corrupt_ptr = (volatile uint16_t *)&config._vbat_offset;
+  CHECK(config_save() == -1);
+}
+
 static void test_checksum_ok_invalidation_on_failure(void) {
   reset_all(true);
   CHECK(caldata_save(2) == 0);
@@ -629,6 +651,7 @@ int main(void) {
   test_unlock_skip_and_relock();
   test_erase_and_program_errors();
   test_caldata_and_config_save_and_readback_corruption();
+  test_ram_mutation_during_flash_program_fails();
   test_checksum_ok_invalidation_on_failure();
   test_callers_report_save_failures();
   printf("test_wi9_flash_save: PASS\n");

@@ -51,15 +51,21 @@ uint32_t properties_checksum(const properties_t *src) {
   return checksum(src, sizeof(*src) - sizeof(src->checksum));
 }
 
+static bool verify_flash_block(const void *flash_ro, const void *ram_src,
+                               size_t total_size, uint32_t flash_crc) {
+  return memcmp(flash_ro, ram_src, total_size) == 0 &&
+         checksum(flash_ro, total_size - sizeof(uint32_t)) == flash_crc;
+}
+
 int config_save(void) {
   // Apply magic word and calculate checksum
   config.magic = CONFIG_MAGIC;
   config.checksum = checksum(&config, sizeof config - sizeof config.checksum);
 
-  // write to flash and verify read-back
+  // write to flash and verify read-back and flash copy self-consistency
   const config_t *dst_ro = (const config_t *)SAVE_CONFIG_ADDR;
   if (flash_program_half_word_buffer((uint16_t*)SAVE_CONFIG_ADDR, (uint16_t*)&config, sizeof(config_t)) != 0 ||
-      memcmp(dst_ro, &config, sizeof(config_t)) != 0)
+      !verify_flash_block(dst_ro, &config, sizeof(config_t), dst_ro->checksum))
     return -1;
   return 0;
 }
@@ -88,10 +94,11 @@ int caldata_save(uint32_t id) {
   current_props.magic = PROPERTIES_MAGIC;
   current_props.checksum = checksum(&current_props, sizeof current_props - sizeof current_props.checksum);
 
-  // write to flash and verify read-back
+  // write to flash and verify read-back and flash copy self-consistency
   uint16_t *dst = (uint16_t*)calibration_slot_area(id);
+  const properties_t *dst_ro = (const properties_t *)dst;
   if (flash_program_half_word_buffer(dst, (uint16_t*)&current_props, sizeof(properties_t)) != 0 ||
-      memcmp(dst, &current_props, sizeof(properties_t)) != 0) {
+      !verify_flash_block(dst_ro, &current_props, sizeof(properties_t), dst_ro->checksum)) {
     if (lastsaveid == id)
       lastsaveid = NO_SAVE_SLOT;
     return -1;

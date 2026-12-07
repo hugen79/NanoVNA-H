@@ -115,7 +115,7 @@ typedef union {
   uint32_t align_word;
 } measure_memory_t;
 
-// Memory for measure cache data (exact union size = 80 B on F072)
+// Memory for measure cache data (exact union size = 76 B on 32-bit ARM targets)
 static _Alignas(measure_memory_t) uint8_t measure_memory[sizeof(measure_memory_t)];
 
 // Measure math functions
