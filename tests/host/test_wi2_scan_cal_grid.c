@@ -142,6 +142,7 @@ void plot_init(void) {}
 void draw_all(void) {}
 void update_grid(freq_t start, freq_t stop) { (void)start; (void)stop; }
 void request_to_redraw(uint16_t mask) { redraw_request |= mask; }
+void request_battery_redraw(void) {}
 void plot_set_measure_mode(uint8_t m) { (void)m; }
 void si5351_init(void) {}
 void si5351_disable_output(void) {}

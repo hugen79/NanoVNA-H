@@ -222,6 +222,50 @@ static void measurementDataSmooth(uint16_t ch_mask){
 }
 #endif
 
+static inline void thread1_loop_step(void)
+{
+  bool completed = false;
+  uint16_t mask = get_sweep_mask();
+  if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
+    completed = sweep(true, mask);
+    sweep_mode&=~SWEEP_ONCE;
+  } else {
+    __WFI();
+  }
+  // Run Shell command in sweep thread
+  while (shell_function) {
+    shell_function(shell_nargs - 1, &shell_args[1]);
+    shell_function = 0;
+    osalSysLock();
+    osalThreadDequeueNextI(&shell_thread, MSG_OK);
+    osalOsRescheduleS();
+    osalSysUnlock();
+  }
+  // Process UI inputs
+  sweep_mode|= SWEEP_UI_MODE;
+  ui_process();
+  sweep_mode&=~SWEEP_UI_MODE;
+  // Process collected data, calculate trace coordinates and plot only if scan completed
+  if (completed) {
+#ifdef __USE_SMOOTH__
+//    START_PROFILE;
+    if (smooth_factor)
+      measurementDataSmooth(mask);
+//    STOP_PROFILE;
+#endif
+//      START_PROFILE
+    if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) transform_domain(mask);
+//      STOP_PROFILE;
+    // Prepare draw graphics, cache all lines, mark screen cells for redraw
+    request_to_redraw(REDRAW_PLOT);
+  }
+  request_battery_redraw();
+#ifndef DEBUG_CONSOLE_SHOW
+  // plot trace and other indications as raster
+  draw_all();
+#endif
+}
+
 static THD_WORKING_AREA(waThread1, 1024);
 static THD_FUNCTION(Thread1, arg)
 {
@@ -238,46 +282,7 @@ static THD_FUNCTION(Thread1, arg)
   //Initialize graph plotting
   plot_init();
   while (1) {
-    bool completed = false;
-    uint16_t mask = get_sweep_mask();
-    if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
-      completed = sweep(true, mask);
-      sweep_mode&=~SWEEP_ONCE;
-    } else {
-      __WFI();
-    }
-    // Run Shell command in sweep thread
-    while (shell_function) {
-      shell_function(shell_nargs - 1, &shell_args[1]);
-      shell_function = 0;
-      osalSysLock();
-      osalThreadDequeueNextI(&shell_thread, MSG_OK);
-      osalOsRescheduleS();
-      osalSysUnlock();
-    }
-    // Process UI inputs
-    sweep_mode|= SWEEP_UI_MODE;
-    ui_process();
-    sweep_mode&=~SWEEP_UI_MODE;
-    // Process collected data, calculate trace coordinates and plot only if scan completed
-    if (completed) {
-#ifdef __USE_SMOOTH__
-//    START_PROFILE;
-      if (smooth_factor)
-        measurementDataSmooth(mask);
-//    STOP_PROFILE;
-#endif
-//      START_PROFILE
-      if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) transform_domain(mask);
-//      STOP_PROFILE;
-      // Prepare draw graphics, cache all lines, mark screen cells for redraw
-      request_to_redraw(REDRAW_PLOT);
-    }
-    request_to_redraw(REDRAW_BATTERY);
-#ifndef DEBUG_CONSOLE_SHOW
-    // plot trace and other indications as raster
-    draw_all();
-#endif
+    thread1_loop_step();
   }
 }
 

@@ -17,12 +17,15 @@ NanoVNA-H4 `TARGET = F303`
 
 
 
-It is recommended to compile with gcc-arm-none-eabi 8, and exceptions may occur with other versions of the compiler.
-Please sync the CibiOS submodule before compiling.
+It is recommended to compile with `gcc-arm-none-eabi-8-2018-q4-major` (`gcc-arm-none-eabi` 8), as other compiler versions may produce oversized binaries or build errors.
+
+This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The unpinned/upstream `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
 
 ```
-$ git submodule update --init --recursive
+$ 7z x ChibiOS.7z
 ```
+
+If you keep the extracted `ChibiOS` directory elsewhere (or want out-of-tree build artifacts), pass `CHIBIOS=/path/to/ChibiOS` and `BUILDDIR=/path/to/build` to `make`.
 
 
 
@@ -43,13 +46,21 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util p7zip-full
 ```
 
 ```
-$ make
+$ 7z x ChibiOS.7z
+$ make TARGET=F072    # NanoVNA-H  -> build/H.bin
+$ make TARGET=F303    # NanoVNA-H4 -> build/H4.bin
+```
+
+To run the host regression test suite:
+
+```
+$ ./tests/host/run.sh
 ```
 
 
@@ -129,29 +140,27 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util p7zip-full
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#fetch-source-code)Fetch source code
 
-Fetch source and submodule.
+Extract the bundled ChibiOS archive after cloning (do not use `git submodule update`):
 
 ```
-$ git clone https://github.com/ttrftech/NanoVNA.git
-$ cd NanoVNA
-$ git submodule update --init --recursive
+$ 7z x ChibiOS.7z
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#build)Build
 
-Just make in the directory.
+Run `make` in the repository root (`TARGET=F072` for NanoVNA-H -> `build/H.bin`, `TARGET=F303` for NanoVNA-H4 -> `build/H4.bin`):
 
 ```
-$ make
+$ make TARGET=F072
 
 ```
 
@@ -175,7 +184,7 @@ First, make device enter DFU mode by one of following methods.
 Then, flash firmware using dfu-util via USB.
 
 ```
-$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/ch.bin
+$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/H.bin   # or build/H4.bin for NanoVNA-H4
 
 ```
 

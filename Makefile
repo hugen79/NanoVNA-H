@@ -73,7 +73,7 @@ endif
 ##############################################################################
 
 ifeq ($(VERSION),)
-  VERSION="$(shell git describe --tags)"
+  VERSION="$(shell git describe --tags 2>/dev/null || echo unknown)"
 endif
 
 ##############################################################################
@@ -110,7 +110,7 @@ endif
 
 # Imported source files and paths
 #CHIBIOS = ../ChibiOS-RT
-CHIBIOS = ChibiOS
+CHIBIOS ?= ChibiOS
 PROJ = .
 # Startup files.
 # HAL-OSAL files (optional).
@@ -277,11 +277,23 @@ ULIBS = -lm
 # End of user defines
 ##############################################################################
 
+ifeq ($(BUILDDIR),)
+  BUILDDIR = build
+endif
+ifeq ($(BUILDDIR),.)
+  BUILDDIR = build
+endif
+DEPDIR = $(BUILDDIR)/dep
 RULESPATH = $(CHIBIOS)/os/common/startup/ARMCMx/compilers/GCC
-include $(RULESPATH)/rules.mk
+ifneq ($(wildcard $(RULESPATH)/rules.mk),)
+  $(shell mkdir -p "$(BUILDDIR)" && sed 's#\.dep#$(DEPDIR)#g' "$(RULESPATH)/rules.mk" > "$(BUILDDIR)/chibios-rules.mk")
+  include $(BUILDDIR)/chibios-rules.mk
+else
+  include $(RULESPATH)/rules.mk
+endif
 
-flash: build/$(PROJECT).bin
-	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/$(PROJECT).bin
+flash: $(BUILDDIR)/$(PROJECT).bin
+	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BUILDDIR)/$(PROJECT).bin
 
 dfu:
 	-@printf "reset dfu\r" >/dev/cu.usbmodem401

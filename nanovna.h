@@ -1099,6 +1099,7 @@ float groupdelay_from_array(int i, const float *v);
 void plot_init(void);
 void update_grid(freq_t fstart, freq_t fstop);
 void request_to_redraw(uint16_t mask);
+void request_battery_redraw(void);
 void request_to_draw_cells_behind_menu(void);
 void request_to_draw_cells_behind_numeric_input(void);
 void request_to_draw_marker(uint16_t idx);
