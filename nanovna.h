@@ -394,6 +394,7 @@ void VNAShell_executeCMDLine(char *line);
 #define REMOTE_NONE     0
 #define REMOTE_PRESS    1
 #define REMOTE_RELEASE  2
+#define REMOTE_TAP      3
 typedef struct {
   char new_str[6];
   int16_t x;
@@ -409,8 +410,9 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 #define SWEEP_ONCE      0x02
 #define SWEEP_SCAN_GRID 0x04
 #define SWEEP_BINARY    0x08
-#define SWEEP_REMOTE  0x40
-#define SWEEP_UI_MODE 0x80
+#define SWEEP_UI_BUSY   0x20
+#define SWEEP_REMOTE    0x40
+#define SWEEP_UI_MODE   0x80
 
 extern  uint8_t sweep_mode;
 extern const char *const info_about[];

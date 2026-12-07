@@ -99,8 +99,13 @@ static inline void usbStart(void *usbp, const USBConfig *cfg) { (void)usbp; (voi
 static inline void usbConnectBus(void *usbp) { (void)usbp; }
 static inline size_t chnReadTimeout(void *chn, uint8_t *bp, size_t n, systime_t time) { (void)chn; (void)bp; (void)n; (void)time; return 0; }
 static inline size_t chnWriteTimeout(void *chn, const uint8_t *bp, size_t n, systime_t time) { (void)chn; (void)bp; (void)n; (void)time; return n; }
+#ifdef HOST_CUSTOM_STREAM_HOOKS
+size_t streamWrite(void *s, const void *b, size_t n);
+size_t streamRead(void *s, void *b, size_t n);
+#else
 static inline size_t streamWrite(void *s, const void *b, size_t n) { (void)s; (void)b; return n; }
 static inline size_t streamRead(void *s, void *b, size_t n) { (void)s; (void)b; (void)n; return 0; }
+#endif
 static inline void NVIC_SystemReset(void) {}
 static inline size_t sdWriteTimeout(void *s, const uint8_t *b, size_t n, systime_t t) { (void)s; (void)b; (void)t; return n; }
 static inline size_t sdReadTimeout(void *s, uint8_t *b, size_t n, systime_t t) { (void)s; (void)b; (void)n; (void)t; return 0; }

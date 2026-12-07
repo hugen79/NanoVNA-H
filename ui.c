@@ -397,11 +397,17 @@ static void touch_prepare_sense(void) {
 }
 
 #ifdef __REMOTE_DESKTOP__
-static uint8_t touch_remote = REMOTE_NONE;
+static volatile uint8_t touch_remote = REMOTE_NONE;
 void remote_touch_set(uint16_t state, int16_t x, int16_t y) {
-  touch_remote = state;
-  if (x!=-1) last_touch_x = x;
-  if (y!=-1) last_touch_y = y;
+  osalSysLock();
+  if (state == REMOTE_RELEASE && touch_remote == REMOTE_PRESS && last_touch_status == 0) {
+    touch_remote = REMOTE_TAP;
+  } else {
+    touch_remote = (uint8_t)state;
+    if (x != -1) last_touch_x = x;
+    if (y != -1) last_touch_y = y;
+  }
+  osalSysUnlock();
   handle_touch_interrupt();
 }
 #endif
@@ -411,7 +417,10 @@ static void touch_start_watchdog(void) {
   touch_status_flag^=TOUCH_INTERRUPT_ENABLED;
   adc_start_analog_watchdog();
 #ifdef __REMOTE_DESKTOP__
-  touch_remote = REMOTE_NONE;
+  osalSysLock();
+  if (touch_remote == REMOTE_RELEASE)
+    touch_remote = REMOTE_NONE;
+  osalSysUnlock();
 #endif
 }
 
@@ -469,9 +478,19 @@ static int touch_check(void) {
       last_touch_y = y;
     }
 #ifdef __REMOTE_DESKTOP__
+    osalSysLock();
     touch_remote = REMOTE_NONE;
+    osalSysUnlock();
   } else {
-    stat = touch_remote == REMOTE_PRESS;
+    osalSysLock();
+    uint8_t remote = touch_remote;
+    if (remote == REMOTE_TAP) {
+      touch_remote = REMOTE_RELEASE;
+      stat = 1;
+    } else {
+      stat = (remote == REMOTE_PRESS);
+    }
+    osalSysUnlock();
 #endif
   }
 
@@ -2088,6 +2107,7 @@ static void ui_save_file(char *name, uint8_t format) {
   char fs_filename[FF_LFN_BUF];
   file_save_cb_t save = file_opt[format].save;
   if (save == NULL) return;
+  sweep_mode |= SWEEP_UI_BUSY;
   // For screenshot need back to normal mode and redraw screen before capture!!
   // Redraw use spi_buffer so need do it before any file ops
   if (ui_mode != UI_NORMAL && (file_opt[format].opt & FILE_OPT_REDRAW)) {
@@ -2123,6 +2143,7 @@ static void ui_save_file(char *name, uint8_t format) {
     restore_domain_mode();
     request_to_redraw(REDRAW_PLOT);
   }
+  sweep_mode &= ~SWEEP_UI_BUSY;
   if (keyboard_temp == 1) toggle_sweep();
   ui_message_box("SD CARD SAVE", res == FR_OK ? fs_filename : "  Fail write  ", 2000);
   request_to_redraw(REDRAW_AREA|REDRAW_FREQUENCY);

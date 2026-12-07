@@ -99,33 +99,40 @@ static FRESULT sd_open_dir(DIR* dp, const TCHAR* path, const TCHAR* pattern) {
   return f_opendir(dp, path);
 }
 
-static void browser_open_file(int sel) {
-  FILINFO fno;
+static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
   DIR dj;
-  int cnt;
-  if ((uint16_t)sel >= file_count) return;
-  if (f_mount(fs_volume, "", 1) != FR_OK) return;
-repeat:
-  cnt = sel;
-  if (sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) return;  // open dir
-  while (sd_findnext(&dj, &fno) == FR_OK && cnt != 0) cnt--;         // skip cnt files
+  int cnt = sel;
+  if (sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) return false;
+  while (sd_findnext(&dj, fno) == FR_OK && cnt != 0) cnt--;
   f_closedir(&dj);
-  if (cnt != 0) return;
+  if (cnt != 0) return false;
 
   // Delete file if in delete mode
-  if (browser_mode & BROWSER_DELETE) {f_unlink(fno.fname); return;}
+  if (browser_mode & BROWSER_DELETE) { f_unlink(fno->fname); return false; }
 
-  // Load file, get load function
   file_load_cb_t load = file_opt[keypad_mode].load;
-  if (load == NULL) return;
-  //
+  if (load == NULL) return false;
   lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
-
-  if (f_open(fs_file, fno.fname, FA_READ) != FR_OK) return;
-  //  START_PROFILE;
-  const char *error = load(fs_file, &fno, keypad_mode);
+  if (f_open(fs_file, fno->fname, FA_READ) != FR_OK) return false;
+  *error_out = load(fs_file, fno, keypad_mode);
   f_close(fs_file);
-  //  STOP_PROFILE;
+  return true;
+}
+
+static void browser_open_file(int sel) {
+  FILINFO fno;
+  if ((uint16_t)sel >= file_count) return;
+  sweep_mode |= SWEEP_UI_BUSY;
+  if (f_mount(fs_volume, "", 1) != FR_OK) {
+    sweep_mode &= ~SWEEP_UI_BUSY;
+    return;
+  }
+repeat:
+  sweep_mode |= SWEEP_UI_BUSY;
+  const char *error = NULL;
+  bool loaded = browser_run_file_io(sel, &fno, &error);
+  sweep_mode &= ~SWEEP_UI_BUSY;
+  if (!loaded) return;
   // Check, need continue load next or previous file
   bool need_continue = file_opt[keypad_mode].opt & FILE_OPT_CONTINUE;
   if (error) {
@@ -171,9 +178,11 @@ static void browser_draw_buttons(void) {
 static void browser_draw_page(int page) {
   FILINFO fno;
   DIR dj;
+  sweep_mode |= SWEEP_UI_BUSY;
   // Mount SD card and open directory
   if (f_mount(fs_volume, "", 1) != FR_OK ||
       sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) {
+    sweep_mode &= ~SWEEP_UI_BUSY;
     ui_message_box("ERROR", "NO CARD", 2000);
     ui_mode_normal();
     return;
@@ -215,6 +224,7 @@ static void browser_draw_page(int page) {
 
   browser_draw_buttons();
   lcd_printf((LCD_WIDTH - FONT_STR_WIDTH(6)) / 2, LCD_HEIGHT - (FILE_BOTTOM_HEIGHT + FONT_STR_HEIGHT) / 2, "- %u | %u -", page, page_count);
+  sweep_mode &= ~SWEEP_UI_BUSY;
   return;
 }
 

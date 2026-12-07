@@ -37,6 +37,7 @@
 // #define VNA_SHELL_THREAD
 
 static BaseSequentialStream *shell_stream = 0;
+static thread_t *volatile shell_quiet_thread = NULL;
 threads_queue_t shell_thread;
 
 // Shell new line
@@ -517,6 +518,7 @@ transform_domain(uint16_t ch_mask)
 int shell_printf(const char *fmt, ...)
 {
   if (shell_stream == NULL) return 0;
+  if (shell_quiet_thread != NULL && chThdGetSelfX() == shell_quiet_thread) return 0;
   va_list ap;
   int formatted_bytes;
   va_start(ap, fmt);
@@ -525,8 +527,14 @@ int shell_printf(const char *fmt, ...)
   return formatted_bytes;
 }
 
-static void shell_write(const void *buf, uint32_t size) {streamWrite(shell_stream, buf, size);}
-static int  shell_read(void *buf, uint32_t size)        {return streamRead(shell_stream, buf, size);}
+static void shell_write(const void *buf, uint32_t size) {
+  if (shell_stream == NULL) return;
+  streamWrite(shell_stream, buf, size);
+}
+static int  shell_read(void *buf, uint32_t size) {
+  if (shell_stream == NULL) return 0;
+  return streamRead(shell_stream, buf, size);
+}
 //static void shell_put(uint8_t c)                      {streamPut(shell_stream, c);}
 //static uint8_t shell_getc(void)                       {return streamGet(shell_stream);}
 
@@ -3020,7 +3028,9 @@ typedef struct {
 // Command can run in shell thread (if sweep thread process UI, not sweep)
 #define CMD_RUN_IN_UI   4
 // Command can run in load script
-#define CMD_RUN_IN_LOAD 8
+#define CMD_RUN_IN_LOAD       8
+// Command may bypass CMD_WAIT_MUTEX in UI mode even while SWEEP_UI_BUSY is set
+#define CMD_RUN_IN_UI_ANYTIME 16
 
 static const VNAShellCommand commands[] =
 {
@@ -3038,7 +3048,7 @@ static const VNAShellCommand commands[] =
 #endif
     {"bandwidth"   , cmd_bandwidth   , CMD_RUN_IN_LOAD},
 #ifdef __USE_RTC__
-    {"time"        , cmd_time        , CMD_RUN_IN_UI},
+    {"time"        , cmd_time        , CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME},
 #endif
 #ifdef ENABLE_SD_CARD_COMMAND
     {"sd_list"     , cmd_sd_list     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
@@ -3070,8 +3080,8 @@ static const VNAShellCommand commands[] =
 #endif
     {"touchcal"    , cmd_touchcal    , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
     {"touchtest"   , cmd_touchtest   , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
-    {"pause"       , cmd_pause       , CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
-    {"resume"      , cmd_resume      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
+    {"pause"       , cmd_pause       , CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME|CMD_RUN_IN_LOAD},
+    {"resume"      , cmd_resume      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME|CMD_RUN_IN_LOAD},
 #ifdef __SD_CARD_LOAD__
     {"msg"         , cmd_msg         , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #endif
@@ -3088,8 +3098,8 @@ static const VNAShellCommand commands[] =
 #endif
 #ifdef __REMOTE_DESKTOP__
     {"refresh"     , cmd_refresh     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
-    {"touch"       , cmd_touch       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
-    {"release"     , cmd_release     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
+    {"touch"       , cmd_touch       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME},
+    {"release"     , cmd_release     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME},
 #endif
     {"vbat"        , cmd_vbat        , CMD_RUN_IN_LOAD},
     {"tcxo"        , cmd_tcxo        , CMD_RUN_IN_LOAD},
@@ -3273,20 +3283,24 @@ static void shell_init_connection(void){
 }
 #endif
 
-static const VNAShellCommand *VNAShell_parceLine(char *line){
-  // Parse and execute line
-  shell_nargs = parse_line(line, shell_args, ARRAY_COUNT(shell_args));
-  if (shell_nargs > ARRAY_COUNT(shell_args)) {
+static const VNAShellCommand *VNAShell_parceLineArgs(char *line, char **args, uint16_t max_args, uint16_t *out_nargs){
+  uint16_t nargs = (uint16_t)parse_line(line, args, max_args);
+  *out_nargs = nargs;
+  if (nargs > max_args) {
     shell_printf("too many arguments, max " define_to_STR(VNA_SHELL_MAX_ARGUMENTS) "" VNA_SHELL_NEWLINE_STR);
     return NULL;
   }
-  if (shell_nargs > 0) {
+  if (nargs > 0) {
     const VNAShellCommand *scp;
     for (scp = commands; scp->sc_name != NULL; scp++)
-      if (get_str_index(scp->sc_name, shell_args[0]) == 0)
+      if (get_str_index(scp->sc_name, args[0]) == 0)
         return scp;
   }
   return NULL;
+}
+
+static const VNAShellCommand *VNAShell_parceLine(char *line){
+  return VNAShell_parceLineArgs(line, shell_args, ARRAY_COUNT(shell_args), &shell_nargs);
 }
 
 //
@@ -3329,8 +3343,10 @@ static void VNAShell_executeLine(char *line)
   const VNAShellCommand *scp = VNAShell_parceLine(line);
   if (scp) {
     uint16_t cmd_flag = scp->flags;
-    // Skip wait mutex if process UI
-    if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode&SWEEP_UI_MODE)) cmd_flag&=~CMD_WAIT_MUTEX;
+    // Skip wait mutex in UI mode only when SPI1/SD/sweep UI I/O is idle (or command is anytime-safe)
+    if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode & SWEEP_UI_MODE) &&
+        (!(sweep_mode & SWEEP_UI_BUSY) || (cmd_flag & CMD_RUN_IN_UI_ANYTIME)))
+      cmd_flag &= ~CMD_WAIT_MUTEX;
     // Break current sweep operation
     if (scp->flags & CMD_BREAK_SWEEP) operation_requested|=OP_CONSOLE;
     // Add function for run on sweep end or on break sweep
@@ -3346,17 +3362,20 @@ static void VNAShell_executeLine(char *line)
     } else
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
 //  DEBUG_LOG(10, "ok");
-  } else if (**shell_args) // unknown command (not empty), ignore <CR>
+  } else if (shell_nargs > 0 && shell_nargs <= ARRAY_COUNT(shell_args) && *shell_args[0]) // unknown command (not empty), ignore <CR>
     shell_printf("%s?" VNA_SHELL_NEWLINE_STR, shell_args[0]);
 }
 
 void VNAShell_executeCMDLine(char *line) {
-  // Disable shell output (not allow shell_printf write, but not block other output!!)
-  shell_stream = NULL;
-  const VNAShellCommand *scp = VNAShell_parceLine(line);
+  // Suppress script shell_printf output for this thread without clobbering global shell_stream/shell_args
+  char *script_args[VNA_SHELL_MAX_ARGUMENTS + 1];
+  uint16_t script_nargs = 0;
+  thread_t *prev_quiet = shell_quiet_thread;
+  shell_quiet_thread = chThdGetSelfX();
+  const VNAShellCommand *scp = VNAShell_parceLineArgs(line, script_args, ARRAY_COUNT(script_args), &script_nargs);
   if (scp && (scp->flags & CMD_RUN_IN_LOAD))
-    scp->sc_function(shell_nargs - 1, &shell_args[1]);
-  PREPARE_STREAM;
+    scp->sc_function(script_nargs - 1, &script_args[1]);
+  shell_quiet_thread = prev_quiet;
 }
 
 #ifdef __SD_CARD_LOAD__
@@ -3364,19 +3383,19 @@ void VNAShell_executeCMDLine(char *line) {
 #error "Need enable SD card support __USE_SD_CARD__ in nanovna.h, for use __SD_CARD_LOAD__"
 #endif
 bool sd_card_load_config(void){
+  sweep_mode |= SWEEP_UI_BUSY;
   // Mount card
-  if (f_mount(fs_volume, "", 1) != FR_OK)
+  if (f_mount(fs_volume, "", 1) != FR_OK ||
+      f_open(fs_file, "config.ini", FA_OPEN_EXISTING | FA_READ) != FR_OK) {
+    sweep_mode &= ~SWEEP_UI_BUSY;
     return FALSE;
+  }
 
-  if (f_open(fs_file, "config.ini", FA_OPEN_EXISTING | FA_READ) != FR_OK)
-    return FALSE;
-
-  // Disable shell output (not allow shell_printf write, but not block other output!!)
-  shell_stream = NULL;
   _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
-                     sizeof(FATFS) + sizeof(FIL) + 512U + 2048U,
+                     sizeof(FATFS) + sizeof(FIL) + 512U + VNA_SHELL_MAX_LENGTH + 2048U,
                  "spi_buffer too small to isolate sd_card_load_config from draw region");
-  char *buf = ((char *)fs_file) - 512;
+  char *buf  = ((char *)fs_file) - 512;
+  char *line = buf - VNA_SHELL_MAX_LENGTH;
   UINT size = 0;
   FRESULT res;
 
@@ -3388,27 +3407,23 @@ bool sd_card_load_config(void){
       // New line (CR, LF, or CRLF)
       if (c == '\r' || c == '\n') {
         if (j == 0) continue;
-        shell_line[j] = 0; j = 0;
-        const VNAShellCommand *scp = VNAShell_parceLine(shell_line);
-        if (scp && (scp->flags&CMD_RUN_IN_LOAD))
-          scp->sc_function(shell_nargs - 1, &shell_args[1]);
+        line[j] = 0; j = 0;
+        VNAShell_executeCMDLine(line);
         continue;
       }
       // Others (skip)
       if (c < 0x20) continue;
       // Store
       if (j < VNA_SHELL_MAX_LENGTH - 1)
-        shell_line[j++] = (char)c;
+        line[j++] = (char)c;
     }
   }
   if (res == FR_OK && j > 0) {
-    shell_line[j] = 0;
-    const VNAShellCommand *scp = VNAShell_parceLine(shell_line);
-    if (scp && (scp->flags&CMD_RUN_IN_LOAD))
-      scp->sc_function(shell_nargs - 1, &shell_args[1]);
+    line[j] = 0;
+    VNAShell_executeCMDLine(line);
   }
   f_close(fs_file);
-  PREPARE_STREAM;
+  sweep_mode &= ~SWEEP_UI_BUSY;
   return TRUE;
 }
 #endif

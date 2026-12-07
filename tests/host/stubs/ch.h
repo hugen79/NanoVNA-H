@@ -39,6 +39,11 @@ static inline thread_t *chThdCreateStatic(void *wsp, size_t size, tprio_t prio, 
   (void)wsp; (void)size; (void)prio; (void)pf; (void)arg;
   return NULL;
 }
+#ifdef HOST_CUSTOM_THREAD_HOOKS
+thread_t *chThdGetSelfX(void);
+#else
+static inline thread_t *chThdGetSelfX(void) { return NULL; }
+#endif
 #ifdef HOST_CUSTOM_OSAL_HOOKS
 void chThdSleepMilliseconds(uint32_t ms);
 void osalSysLock(void);
