@@ -334,7 +334,7 @@ static const uint8_t conf_data_ch1_select[] = {
 static void
 tlv320aic3204_bulk_write(const uint8_t *buf, int len)
 {
-  i2c_transfer(AIC3204_ADDR, buf, len);
+  rf_i2c_write(AIC3204_ADDR, buf, len);
 }
 
 #if 0

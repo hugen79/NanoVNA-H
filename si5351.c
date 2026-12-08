@@ -74,7 +74,7 @@ inline void si5351_set_timing(int i, int v) {timings[i]=US2ST(v);}
 
 uint32_t si5351_get_frequency(void)
 {
-  return current_freq;
+  return rf_i2c_failed ? 0 : current_freq;
 }
 
 #ifdef USE_VARIABLE_OFFSET
@@ -93,7 +93,7 @@ void si5351_set_power(uint8_t drive_strength){
 
 void si5351_bulk_write(const uint8_t *buf, int len)
 {
-  i2c_transfer(SI5351_I2C_ADDR, buf, len);
+  rf_i2c_write(SI5351_I2C_ADDR, buf, len);
 }
 
 #if 0
@@ -143,6 +143,8 @@ const uint8_t si5351_configs[] = {
   0 // sentinel
 };
 
+static int program_frequency(uint32_t freq, uint8_t drive_strength, bool set_gain);
+
 void
 si5351_init(void)
 {
@@ -154,7 +156,10 @@ si5351_init(void)
   }
   si5351_set_band_mode(config._band_mode);
   // Set any (let it be XTALFREQ) frequency for AIC can run
-  si5351_set_frequency(XTALFREQ, 0);
+  // The codec may still need this clock for initialization. Do not access
+  // its gain registers before it is configured and on the correct page.
+  program_frequency(XTALFREQ, 0, false);
+  current_band = 0; // Apply the codec gain on the next measurement.
 }
 
 static const uint8_t disable_output[] = {
@@ -538,11 +543,12 @@ si5351_get_harmonic_lvl(uint32_t freq){
 #define FREQ_CHANNEL         1
 #define AUDIO_CODEC_CHANNEL  2
 
-int
-si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
+static int
+program_frequency(uint32_t freq, uint8_t drive_strength, bool set_gain)
 {
   uint8_t band;
   int delay = 0;
+  if (rf_i2c_failed) return -1;
   if (freq == 0) return 0;
   uint32_t rdiv = 0;
   uint32_t fdiv, pll_n;
@@ -574,7 +580,7 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     current_power = drive_strength;
   }
 
-  if (freq == current_freq)
+  if (freq == current_freq && current_band)
     return DELAY_CHANNEL_CHANGE;
 
   if (current_band != band) {
@@ -582,7 +588,7 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     if (DELAY_RESET_PLL_BEFORE)
       si5351_reset_pll(SI5351_PLL_RESET_A | SI5351_PLL_RESET_B);
     // Set new gain values
-    if (band_s[current_band].l_gain != band_s[band].l_gain || band_s[current_band].r_gain != band_s[band].r_gain)
+    if (set_gain && (band_s[current_band].l_gain != band_s[band].l_gain || band_s[current_band].r_gain != band_s[band].r_gain))
       tlv320aic3204_set_gain(band_s[band].l_gain, band_s[band].r_gain);
     // Add delay
     if (DELAY_RESET_PLL_BEFORE)
@@ -660,6 +666,14 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     current_band = band;
     delay = DELAY_BANDCHANGE;
   }
+  if (rf_i2c_failed) {
+    si5351_reset_cache();
+    return -1;
+  }
   current_freq = freq;
   return delay;
+}
+
+int si5351_set_frequency(uint32_t freq, uint8_t drive_strength) {
+  return program_frequency(freq, drive_strength, true);
 }

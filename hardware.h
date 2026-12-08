@@ -86,6 +86,14 @@ void i2c_set_timings(uint32_t timings);
 bool i2c_transfer(uint8_t addr, const uint8_t *w, size_t wn);
 bool i2c_receive(uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn);
 
+// A failed write invalidates the RF chain until the sweep owner reinitializes
+// both devices. Skip the rest of a partially applied register sequence.
+extern volatile bool rf_i2c_failed;
+static inline void rf_i2c_write(uint8_t addr, const uint8_t *data, size_t size) {
+  if (!rf_i2c_failed && !i2c_transfer(addr, data, size))
+    rf_i2c_failed = true;
+}
+
 /*
  * rtc.c
  */

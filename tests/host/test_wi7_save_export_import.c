@@ -392,6 +392,7 @@ static bool g_inject_sample = false;
 static float g_mock_s11[2] = {0.25f, -0.5f};
 static float g_mock_s21[2] = {0.125f, 0.375f};
 static uint8_t g_current_chan = 0;
+static int g_nack_channel = -1;
 static int g_sweep_sample_calls = 0;
 static int g_stall_after_samples = -1;
 static unsigned g_stall_wakes;
@@ -413,7 +414,10 @@ int16_t adc_vbat_read(void) { return 4000; }
 void i2c_set_timings(uint32_t t) { (void)t; }
 void i2c_start(void) {}
 void tlv320aic3204_init(void) {}
-void tlv320aic3204_select(uint8_t c) { g_current_chan = c; }
+void tlv320aic3204_select(uint8_t c) {
+  if (c == g_nack_channel) rf_i2c_failed = true;
+  else g_current_chan = c;
+}
 void si5351_init(void) {}
 void si5351_set_band_mode(uint16_t m) { (void)m; }
 int si5351_set_frequency(uint32_t f, uint8_t p) { (void)f; (void)p; return 0; }
@@ -1648,7 +1652,48 @@ static void test_sd_read_frames(void) {
 #endif
 }
 
+static void test_i2c_measurement_fault(void) {
+  reset_host_state();
+  g_inject_sample = true;
+  g_nack_channel = 1;
+  char *scan_args[] = {"1000000", "21000000", "21", "7"};
+  cmd_scan_bin(4, scan_args);
+  CHECK(strcmp(g_shell_out, "err: i2c" VNA_SHELL_NEWLINE_STR) == 0);
+  CHECK(rf_i2c_failed && recovery_grid == RECOVERY_FROZEN_GRID);
+  CHECK(g_sweep_sample_calls == 1 && p_sweep == 0);
+  CHECK(prepare_touchstone_export(SWEEP_CH0_MEASURE) == TOUCHSTONE_UNAVAILABLE);
+  reset_shell();
+  cmd_data(0, NULL);
+  CHECK(strcmp(g_shell_out, TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+
+  // Retry initialization without DMA, then wait for a real sample interrupt.
+  g_nack_channel = -1;
+  thread1_loop_step();
+  CHECK(!rf_i2c_failed && sweep_capture_unavailable());
+  for (unsigned m = 0; m < MARKERS_MAX; ++m) markers[m].enabled = false;
+  i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+  thread1_loop_step();
+  CHECK(sweep_capture_is_frozen() && !sweep_capture_unavailable());
+  CHECK(p_sweep == sweep_points && g_sweep_sample_calls == 1 + 2 * sweep_points);
+
+  // A failed collection cannot change the prior calibration, even when the
+  // requested grid differs and collection would normally reset its flags.
+  g_nack_channel = 0;
+  cal_frequency0 = 1234567;
+  cal_status = CALSTAT_LOAD;
+  cal_data[CAL_OPEN][0][0] = 0.875f;
+  uint16_t saved_bandwidth = config._bandwidth;
+  CHECK(!cal_collect(CAL_OPEN));
+  CHECK(rf_i2c_failed && sweep_capture_unavailable());
+  CHECK(cal_frequency0 == 1234567 && cal_status == (CALSTAT_LOAD | CALSTAT_INTERPOLATED));
+  CHECK(cal_data[CAL_OPEN][0][0] == 0.875f && config._bandwidth == saved_bandwidth);
+  g_nack_channel = -1;
+  rf_i2c_failed = false;
+  recovery_grid = RECOVERY_IDLE;
+}
+
 int main(void) {
+  test_i2c_measurement_fault();
   test_sd_read_frames();
   test_syn22_data_and_snp_domain_time();
   test_scan_capture_channels();

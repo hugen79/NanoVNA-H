@@ -59,6 +59,7 @@ static uint8_t  g_host_flash_props[SAVEAREA_MAX * SAVE_PROP_CONFIG_SIZE];
 #include "../../data_storage.c"
 #pragma GCC diagnostic ignored "-Wunused-variable"
 #include "../../si5351.c"
+#include "../../tlv320aic3204.c"
 #pragma GCC diagnostic pop
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wunused-function"
@@ -112,6 +113,10 @@ const uint8_t x6x10_bits[256 * 10] = {0};
 static uint8_t  g_si_regs[256];
 static uint32_t g_si_reg_writes[256];
 static int      g_si_i2c_txns = 0;
+static int      fail_addr = -1;
+static unsigned failed_writes, codec_writes;
+static uint32_t first_timing, last_timing;
+static unsigned timing_changes;
 
 static void reset_si5351_capture(void) {
   memset(g_si_reg_writes, 0, sizeof(g_si_reg_writes));
@@ -119,6 +124,11 @@ static void reset_si5351_capture(void) {
 }
 
 bool i2c_transfer(uint8_t addr, const uint8_t *wdata, size_t wsize) {
+  if (addr == fail_addr) {
+    ++failed_writes;
+    return false;
+  }
+  if (addr == AIC3204_ADDR) ++codec_writes;
   if (addr == SI5351_I2C_ADDR && wsize >= 2) {
     uint8_t reg = wdata[0];
     g_si_i2c_txns++;
@@ -163,11 +173,11 @@ uint16_t adc_single_read(uint32_t ch) { (void)ch; return 0; }
 void adc_start_analog_watchdog(void) {}
 void adc_stop_analog_watchdog(void) {}
 int16_t adc_vbat_read(void) { return 4000; }
-void i2c_set_timings(uint32_t t) { (void)t; }
+void i2c_set_timings(uint32_t t) {
+  if (timing_changes++ == 0) first_timing = t;
+  last_timing = t;
+}
 void i2c_start(void) {}
-void tlv320aic3204_init(void) {}
-void tlv320aic3204_select(uint8_t c) { (void)c; }
-void tlv320aic3204_set_gain(uint8_t l, uint8_t r) { (void)l; (void)r; }
 void rtc_init(void) {}
 uint32_t rtc_get_FAT(void) { return 0; }
 float rtc_get_cal(void) { return 0.0f; }
@@ -607,7 +617,40 @@ static void test_syn19_divzero_guards(void) {
   CHECK(!measure_get_value(0, 150000000u, &val));
 }
 
+static void test_rf_programming_failure(void) {
+  reset_host_state();
+  fail_addr = SI5351_I2C_ADDR;
+  si5351_init();
+  CHECK(rf_i2c_failed && current_freq == 0 && failed_writes == 1);
+  // The codec clock is not established. Do not continue the failed sequence.
+  tlv320aic3204_init();
+  CHECK(codec_writes == 0 && failed_writes == 1);
+  fail_addr = -1;
+  thread1_loop_step(); // no DMA interrupt is required to retry I2C
+  CHECK(!rf_i2c_failed && codec_writes > 10 && current_freq == XTALFREQ);
+  CHECK(timing_changes == 2 && first_timing == STM32_I2C_INIT_T && last_timing == STM32_I2C_TIMINGR);
+  CHECK(si5351_set_frequency(XTALFREQ, 0) >= 0);
+  fail_addr = AIC3204_ADDR;
+  tlv320aic3204_select(1);
+  CHECK(si5351_set_frequency(XTALFREQ, 0) < 0 && !si5351_get_frequency());
+  fail_addr = -1;
+  thread1_loop_step();
+
+  fail_addr = AIC3204_ADDR;
+  CHECK(si5351_set_frequency(700000000, SI5351_CLK_DRIVE_STRENGTH_AUTO) < 0);
+  CHECK(rf_i2c_failed && !current_freq && !current_band && failed_writes == 3);
+  thread1_loop_step();
+  CHECK(rf_i2c_failed && failed_writes == 4); // codec initialization failed
+  fail_addr = -1;
+  thread1_loop_step();
+  CHECK(!rf_i2c_failed);
+  CHECK(si5351_set_frequency(700000000, SI5351_CLK_DRIVE_STRENGTH_AUTO) >= 0);
+  CHECK(current_freq == 700000000 && current_band);
+  recovery_grid = RECOVERY_IDLE;
+}
+
 int main(void) {
+  test_rf_programming_failure();
   test_syn17_band_mode_cache_reset();
   test_syn18_fixed_mult_rewrites();
   test_syn19_band_bounds();
