@@ -835,6 +835,61 @@ static size_t build_snp_text(char *out, size_t cap, int pts, const char *eol,
   return pos;
 }
 
+static void test_touchstone_units(void) {
+  const char *headers[] = {
+    "", "# Hz S RI R 50\r\n", "#kHz S ri R 50.0\n", "# mHz s RI R 50\n",
+    "# GHz\tS\tRI\tR\t50 ! fixture\n"
+  };
+  const char *frequencies[] = {"%u000000", "%u000000", "%u000", "%u.000", ".%03u"};
+  char file[4096];
+  for (size_t unit = 0; unit < ARRAY_COUNT(headers); unit++) {
+    reset_host_state();
+    size_t len = (size_t)snprintf(file, sizeof(file), "%s", headers[unit]);
+    for (unsigned i = 100; i <= 300; i += 10) {
+      len += (size_t)snprintf(file + len, sizeof(file) - len, frequencies[unit], i);
+      len += (size_t)snprintf(file + len, sizeof(file) - len, " .125 -.25\n");
+    }
+    FILINFO fno = {.fsize = len};
+    sd_load_bytes(file, len);
+    CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) == NULL);
+    CHECK(sweep_points == 21);
+    for (unsigned i = 0; i < sweep_points; i++) {
+      CHECK(getFrequency(i) == 100000000u + 10000000u * i);
+      CHECK(measured[0][i][0] == .125f && measured[0][i][1] == -.25f);
+    }
+
+    // Re-read actual firmware output, including its header and zero placeholders.
+    reset_sd_mock();
+    CHECK(save_snp(fs_file, FMT_S2P_FILE) == FR_OK);
+    g_sd_pos = 0;
+    CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) == NULL);
+    CHECK(getFrequency(20) == 300000000u && measured[0][20][1] == -.25f);
+    CHECK(measured[1][20][0] == 0.0f);
+  }
+  const char *invalid[] = {
+    "# MHz S MA R 50", "# MHz S DB R 50", "# MHz Y RI R 50", "# MHz S RI R 75",
+    "# MHz S RI R 50 extra", "# MHz S RI R 50\n# kHz S RI R 50"
+  };
+  reset_host_state();
+  for (size_t i = 0; i < ARRAY_COUNT(invalid); i++) {
+    size_t len = (size_t)snprintf(file, sizeof(file), "%s\n", invalid[i]);
+    for (unsigned j = 0; j < 21; j++)
+      len += (size_t)snprintf(file + len, sizeof(file) - len, "%u 1 0\n", j + 1700);
+    FILINFO fno = {.fsize = len};
+    sd_load_bytes(file, len);
+    CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
+    CHECK(frequency0 == 1000000 && frequency1 == 21000000);
+  }
+  uint32_t hz;
+  CHECK(!snp_scaled_integer("0.1000000001", 9, &hz)); // fractional Hz
+  CHECK(!snp_scaled_integer("2.000000001", 9, &hz)); // out of range
+  CHECK(!snp_scaled_integer("42949672960000000000", 0, &hz));
+  CHECK(snp_scaled_integer("1.999999999", 9, &hz) && hz == 1999999999);
+  char low[] = "0.000000001 .5 0";
+  snp_state_t st = {.unit_digits = 9};
+  CHECK(snp_parse_line(low, FMT_S1P_FILE, false, &st) != NULL);
+}
+
 static void test_syn27_line_readers_and_snp_validation(void) {
   FILINFO fno;
   memset(&fno, 0, sizeof(fno));
@@ -984,6 +1039,7 @@ int main(void) {
   test_syn25_sd_write_and_close_errors();
   test_syn29_digit_separator_isolation();
   test_syn26_cal_checksum_and_load_cal();
+  test_touchstone_units();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();
   printf("test_wi7_save_export_import: all checks passed\n");

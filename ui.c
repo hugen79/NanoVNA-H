@@ -1525,25 +1525,35 @@ static FILE_SAVE_CALLBACK(save_snp) {
   return res;
 }
 
-static bool parse_snp_freq(const char *s, freq_t *out) {
-  if (*s < '0' || *s > '9')
-    return false;
-  uint32_t val = 0;
-  while (*s >= '0' && *s <= '9') {
-    uint32_t d = (uint32_t)(*s++ - '0');
-    if (val > (FREQUENCY_MAX - d) / 10U)
-      return false;
-    val = val * 10U + d;
-  }
-  if (*s == '.') {
-    s++;
-    while (*s >= '0' && *s <= '9')
+// Read decimal digits in the declared unit without a float conversion. Digits
+// below one Hz may only be zero. The caller bounds the result for the target.
+static bool snp_scaled_integer(const char *s, int scale, uint32_t *out) {
+  uint32_t value = 0;
+  bool decimal = false, have_digit = false;
+  while (*s) {
+    if (*s == '.' && !decimal) {
+      decimal = true;
       s++;
+      continue;
+    }
+    unsigned digit = (unsigned)(*s++ - '0');
+    if (digit > 9)
+      return false;
+    have_digit = true;
+    if (decimal && scale == 0) {
+      if (digit != 0) return false;
+      continue;
+    }
+    if (value > (FREQUENCY_MAX - digit) / 10U) return false;
+    value = value * 10U + digit;
+    if (decimal) scale--;
   }
-  if (*s != '\0')
-    return false;
-  *out = val;
-  return true;
+  while (scale-- > 0) {
+    if (value > FREQUENCY_MAX / 10U) return false;
+    value *= 10U;
+  }
+  *out = value;
+  return have_digit;
 }
 
 static bool is_valid_float_start(const char *s) {
@@ -1552,18 +1562,42 @@ static bool is_valid_float_start(const char *s) {
 
 typedef struct {
   uint16_t count;
+  int8_t unit_digits; // -1 until an option line is read; headerless files use Hz
   freq_t start, stop, prev;
   uint32_t min_step, max_step;
 } snp_state_t;
 
 static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
   char *args[5];
-  int nargs = parse_line(line, args, 5);
-  if (nargs == 0 || args[0][0] == '#' || args[0][0] == '!')
+  while (*line == ' ' || *line == '\t') line++;
+  if (*line == '#') {
+    int nargs = parse_line(line + 1, args, ARRAY_COUNT(args));
+    // The stored pair is S in real/imaginary form at a 50-ohm reference.
+    if (st->count || (nargs != 3 && nargs != 5) ||
+        !strcmpi(args[1], "S") || !strcmpi(args[2], "RI"))
+      return "Format err";
+    uint32_t reference;
+    if (nargs == 5 && (!strcmpi(args[3], "R") ||
+        !snp_scaled_integer(args[4], 0, &reference) || reference != 50))
+      return "Format err";
+    static const char *const units[] = {"Hz", "kHz", "MHz", "GHz"};
+    for (unsigned i = 0; i < ARRAY_COUNT(units); i++) {
+      if (strcmpi(args[0], units[i])) {
+        int8_t digits = (int8_t)(3 * i);
+        if (st->unit_digits >= 0 && st->unit_digits != digits) return "Format err";
+        st->unit_digits = digits;
+        return NULL;
+      }
+    }
+    return "Format err";
+  }
+  int nargs = parse_line(line, args, ARRAY_COUNT(args));
+  if (nargs == 0)
     return NULL;
   int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
-  freq_t freq = 0;
-  if (nargs < req_args || !parse_snp_freq(args[0], &freq))
+  freq_t freq;
+  if (nargs < req_args || !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
+      || freq < FREQUENCY_MIN)
     return "Format err";
   for (int a = 1; a < req_args; a++) {
     if (!is_valid_float_start(args[a]))
@@ -1600,12 +1634,6 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
   return NULL;
 }
 
-static bool is_comment_line(const char *s) {
-  while (*s == ' ' || *s == '\t')
-    s++;
-  return *s == '#' || *s == '!';
-}
-
 static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, snp_state_t *st) {
   UINT size;
   FRESULT res;
@@ -1615,39 +1643,36 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
   char *line  = buf_8 + buffer_size;
   uint16_t j = 0, i;
   const char *err;
-  bool overflow = false;
+  bool comment = false;
   st->count = 0;
+  st->unit_digits = -1;
   while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
       if (c == '\r' || c == '\n') {                                        // CR, LF, or CRLF
-        if (j == 0) { overflow = false; continue; }
+        comment = false;
+        if (j == 0) continue;
         line[j] = 0; j = 0;
-        bool was_overflow = overflow;
-        overflow = false;
-        if (was_overflow && !is_comment_line(line))
-          return "Format err";
         err = snp_parse_line(line, format, write_measured, st);
         if (err) return err;
       }
-      else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size - 1) line[j++] = (char)c; // Store
-      else overflow = true;
+      else if (c == '!') comment = true;
+      else if (comment || (c < 0x20 && c != '\t')) continue;
+      else if (j < line_size - 1) line[j++] = (char)c;
+      else return "Format err";
     }
   }
   if (res != FR_OK)
     return "Read err";
   if (j > 0) {
     line[j] = 0;
-    if (overflow && !is_comment_line(line))
-      return "Format err";
     err = snp_parse_line(line, format, write_measured, st);
     if (err) return err;
   }
   return NULL;
 }
 
-// Support only NanoVNA format: Hz S RI R 50
+// Support S-parameters in RI form, referenced to 50 ohms.
 static FILE_LOAD_CALLBACK(load_snp) {
   (void)fno;
   snp_state_t st = {0};
