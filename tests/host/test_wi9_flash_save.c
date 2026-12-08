@@ -646,7 +646,32 @@ static void test_callers_report_save_failures(void) {
   CHECK(g_msgbox_hdr[0] == '\0');
 }
 
+static void test_slot_usage(void) {
+  char expected[40];
+  char *bad[] = {"7", "bad", "2junk", "4294967296", "0x", "-1", "0b2", ""};
+  reset_all(true);
+  for (unsigned recall = 0; recall < 2; recall++) {
+    vna_shellcmd_t cmd = recall ? cmd_recall : cmd_save;
+    snprintf(expected, sizeof(expected), "usage: %s 0..%d\r\n", recall ? "recall" : "save", SAVEAREA_MAX - 1);
+    for (unsigned i = 0; i < ARRAY_COUNT(bad); i++) {
+      reset_shell();
+      cmd(1, &bad[i]);
+      CHECK(strcmp(g_shell_out, expected) == 0);
+    }
+    reset_shell();
+    cmd(0, NULL);
+    CHECK(strcmp(g_shell_out, expected) == 0);
+    reset_shell();
+    cmd(2, bad);
+    CHECK(strcmp(g_shell_out, expected) == 0);
+  }
+  CHECK(g_flash_sim.erase_ops == 0);
+  char *binary[] = {"+0b010"};
+  CHECK(shell_slot(1, binary) == 2);
+}
+
 int main(void) {
+  test_slot_usage();
   test_wait_loops_with_eop_and_bsy();
   test_unlock_skip_and_relock();
   test_erase_and_program_errors();

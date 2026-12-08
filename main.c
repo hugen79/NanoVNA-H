@@ -2424,27 +2424,52 @@ VNA_SHELL_FUNCTION(cmd_cal)
   shell_printf("usage: cal [%s]" VNA_SHELL_NEWLINE_STR, cmd_cal_list);
 }
 
+// Slot arguments use the shell's unsigned integer radices. Reject the whole
+// token on an error so malformed input cannot silently operate on slot zero.
+static int shell_slot(int argc, char *argv[]) {
+  if (argc != 1) return -1;
+  const char *p = argv[0];
+  if (*p == '+') p++;
+  unsigned radix = 10;
+  if (p[0] == '0') {
+    if (p[1] == 'x') radix = 16;
+    if (p[1] == 'o') radix = 8;
+    if (p[1] == 'b') radix = 2;
+    if (radix != 10) p += 2;
+  }
+  if (!*p) return -1;
+  unsigned slot = 0;
+  do {
+    // All supported slots are single decimal digits, including in hex.
+    unsigned digit = (unsigned char)*p++ - '0';
+    if (digit > 9 || digit >= radix) return -1;
+    slot = slot * radix + digit;
+    if (slot >= SAVEAREA_MAX) return -1;
+  } while (*p);
+  return (int)slot;
+}
+
 VNA_SHELL_FUNCTION(cmd_save)
 {
-  uint32_t id;
-  if (argc == 1 && (id = my_atoui(argv[0])) < SAVEAREA_MAX) {
-    if (caldata_save(id) != 0)
-      shell_printf("Save failed" VNA_SHELL_NEWLINE_STR);
-    request_to_redraw(REDRAW_CAL_STATUS);
+  int slot = shell_slot(argc, argv);
+  if (slot < 0) {
+    shell_printf("usage: save 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX - 1);
     return;
   }
-  shell_printf("usage: %s 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX-1, "save");
+  if (caldata_save(slot) != 0)
+    shell_printf("Save failed" VNA_SHELL_NEWLINE_STR);
+  request_to_redraw(REDRAW_CAL_STATUS);
 }
 
 VNA_SHELL_FUNCTION(cmd_recall)
 {
-  uint32_t id;
-  if (argc == 1 && (id = my_atoui(argv[0])) < SAVEAREA_MAX) {
-    if (load_properties(id))  // Check for success
-      shell_printf("Err, default load" VNA_SHELL_NEWLINE_STR);
+  int slot = shell_slot(argc, argv);
+  if (slot < 0) {
+    shell_printf("usage: recall 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX - 1);
     return;
   }
-  shell_printf("usage: %s 0..%d" VNA_SHELL_NEWLINE_STR, SAVEAREA_MAX-1, "recall");
+  if (load_properties(slot))
+    shell_printf("Err, default load" VNA_SHELL_NEWLINE_STR);
 }
 
 static const char * const trc_channel_name[] = {
