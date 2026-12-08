@@ -581,7 +581,21 @@ static void test_syn19_single_point_freq(void) {
   puts("PASS: SYN-19 set_frequencies(1) and 1-pt cmd_scan avoid division by zero");
 }
 
+static void test_shell_stimulus_keywords(void) {
+  init_host_firmware_state();
+  char *range[] = {"100000000", "200000000"};
+  char *span[] = {"span", "40000000"};
+  char *cw[] = {"cw", "40000000"};
+  cmd_sweep(2, range);
+  cmd_sweep(2, span);
+  CHECK(frequency0 == 130000000u && frequency1 == 170000000u);
+  cmd_sweep(2, range);
+  cmd_sweep(2, cw);
+  CHECK(frequency0 == 40000000u && frequency1 == 40000000u);
+}
+
 int main(void) {
+  test_shell_stimulus_keywords();
   test_syn03_scan_interpolation();
   test_syn04_cal_interpolate_oob();
   test_syn05_enhanced_response_scan();
