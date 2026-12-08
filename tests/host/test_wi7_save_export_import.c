@@ -1416,6 +1416,65 @@ static void test_cal_media_error_recovery(void) {
   }
 }
 
+static void test_touchstone_ri_fields(void) {
+  char file[2048];
+  FILINFO fno = {0};
+  const char *valid = "+.125 -2.e-1 12345678901234567890e-19 -1E+2";
+  size_t len = 0;
+  for (int i = 0; i < 21; i++)
+    len += (size_t)snprintf(file + len, sizeof(file) - len, "%u %s\n",
+                            1000000u + (unsigned)i * 1000000u, valid);
+  reset_host_state();
+  sd_load_bytes(file, len);
+  fno.fsize = len;
+  CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) == NULL);
+  CHECK(fabsf(measured[0][20][0] - 0.125f) < 1e-6f);
+  CHECK(fabsf(measured[0][20][1] + 0.2f) < 1e-6f);
+  CHECK(fabsf(measured[1][20][0] - 1.2345679f) < 1e-6f);
+  CHECK(measured[1][20][1] == -100.0f);
+
+  float value;
+  char near_limit[] = "340282356779733661637539395458142568447";
+  char underflow[] = "-1e-99999999999999";
+  CHECK(snp_parse_ri(near_limit, &value) && value == FLT_MAX);
+  CHECK(snp_parse_ri(underflow, &value) && value == 0.0f);
+
+  const char *bad_rows[] = {
+    "1junk 0", "1e 0", "0 -2e+", "0 .", "+ 0", "0 1.2.3", "1k 0", "0 -Inf",
+    "NaN 0", "4e38 0", "0 -1e99999999999999999999999", "3.4028236e38 0",
+    "340282356779733661637539395458142568448 0", "\"1\" 0",
+    "1 2 3 4junk", "1 2 3 4 0 0 0 1e-",
+  };
+  for (size_t test = 0; test < ARRAY_COUNT(bad_rows); test++) {
+    bool s2p = test >= ARRAY_COUNT(bad_rows) - 2;
+    len = 0;
+    for (int i = 0; i < 21; i++)
+      len += (size_t)snprintf(file + len, sizeof(file) - len, "%u %s\n",
+                              2000000u + (unsigned)i * 1000000u,
+                              i == 20 ? bad_rows[test] : (s2p ? "2 3 4 5" : "2 3"));
+    sd_load_bytes(file, len);
+    fno.fsize = len;
+    const char *error = load_snp(fs_file, &fno, s2p ? FMT_S2P_FILE : FMT_S1P_FILE);
+    CHECK(error && !strcmp(error, "Format err"));
+    CHECK(sweep_capture_is_frozen() && sweep_points == 21 && frequency0 == 1000000u);
+    CHECK(fabsf(measured[0][0][0] - 0.125f) < 1e-6f && measured[1][20][1] == -100.0f);
+  }
+
+  // An embedded NUL in the last RI token must not concatenate its two digits.
+  len = 0;
+  for (unsigned i = 0; i < 20; i++)
+    len += (size_t)snprintf(file + len, sizeof(file) - len, "%u 2 3\n", 2000000u + i * 1000000u);
+  static const char corrupt_row[] = "22000000 1\0" "2 3\n";
+  memcpy(file + len, corrupt_row, sizeof(corrupt_row) - 1);
+  len += sizeof(corrupt_row) - 1;
+  sd_load_bytes(file, len);
+  fno.fsize = len;
+  const char *error = load_snp(fs_file, &fno, FMT_S1P_FILE);
+  CHECK(error && !strcmp(error, "Format err"));
+  CHECK(sweep_capture_is_frozen() && sweep_points == 21 && frequency0 == 1000000u);
+  CHECK(fabsf(measured[0][0][0] - 0.125f) < 1e-6f && measured[1][20][1] == -100.0f);
+}
+
 static void test_syn27_line_readers_and_snp_validation(void) {
   FILINFO fno;
   memset(&fno, 0, sizeof(fno));
@@ -1709,6 +1768,7 @@ int main(void) {
   test_stalled_import_acquisition();
   test_import_while_dma_remains_stopped();
   test_touchstone_units();
+  test_touchstone_ri_fields();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();
   printf("test_wi7_save_export_import: all checks passed\n");

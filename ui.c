@@ -23,6 +23,7 @@
 #include "hal.h"
 #include "chprintf.h"
 #include <string.h>
+#include <float.h>
 #include "si5351.h"
 
 // Use size optimization (UI not need fast speed, better have smallest size)
@@ -1568,8 +1569,67 @@ static bool snp_scaled_integer(const char *s, int scale, uint32_t *out) {
   return have_digit;
 }
 
-static bool is_valid_float_start(const char *s) {
-  return (*s >= '0' && *s <= '9') || *s == '-' || *s == '+' || *s == '.';
+// Touchstone RI fields are signed decimals with an optional base-ten exponent.
+static __attribute__((noinline)) bool snp_parse_ri(char *s, float *out) {
+  bool negative = *s == '-';
+  if (negative || *s == '+') s++;
+  // Strip leading zeroes and the decimal point in the writable line buffer.
+  char *digits = s, *end = digits;
+  int scale = 0;
+  bool decimal = false, have_digit = false;
+  for (;;) {
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit < 10) {
+      have_digit = true;
+      if (digit || end != digits) *end++ = *s;
+      if (decimal) scale--;
+    } else if (*s == '.' && !decimal) {
+      decimal = true;
+    } else break;
+    s++;
+  }
+  if (!have_digit) return false;
+  if (*s == 'e' || *s == 'E') {
+    s++;
+    bool inverse = *s == '-';
+    if (inverse || *s == '+') s++;
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit >= 10) return false;
+    int exponent = 0;
+    do {
+      // Greater than the entire input line plus the binary32 exponent range.
+      if (exponent < 200) exponent = exponent * 10 + (int)digit;
+      digit = (unsigned)(*++s - '0');
+    } while (digit < 10);
+    scale += inverse ? -exponent : exponent;
+  }
+  if (*s) return false;
+  *end = 0;
+  int count = end - digits;
+  // Halfway between FLT_MAX and 2^128, the first decimal that rounds to
+  // infinity in binary32. Compare the original digits before rounding them.
+  if (count && (count + scale > 39 || (count + scale == 39 &&
+      strcmp(digits, "340282356779733661637539395458142568448") >= 0)))
+    return false;
+
+  if (count > 9) {
+    digits[9] = 0;
+    scale += count - 9;
+  }
+  float value = (float)my_atoui(digits);
+  float step = 10.0f, eight_decades = 1e8f;
+  if (scale < 0) {
+    scale = -scale;
+    step = 0.1f;
+    eight_decades = 1e-8f;
+  }
+  // Even the largest nine-digit mantissa rounds to zero at 10^-56.
+  if (scale > 56) scale = 56;
+  while (scale >= 8) { value *= eight_decades; scale -= 8; }
+  while (scale-- > 0) value *= step;
+  if (vna_isinff(value)) value = FLT_MAX; // The exact range check above passed.
+  *out = negative ? -value : value;
+  return true;
 }
 
 typedef struct {
@@ -1589,7 +1649,8 @@ static uint8_t *snp_grid_row(unsigned row) {
 }
 
 static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
-  char *args[5];
+  char *args[9];
+  if (strchr(line, '"')) return "Format err";
   while (*line == ' ' || *line == '\t') line++;
   if (*line == '#') {
     int nargs = parse_line(line + 1, args, ARRAY_COUNT(args));
@@ -1617,11 +1678,14 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
     return NULL;
   int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
   freq_t freq;
-  if (nargs < req_args || !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
+  if ((nargs != req_args && !(format == FMT_S2P_FILE && (nargs == 7 || nargs == 9))) ||
+      !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
       || freq < FREQUENCY_MIN)
     return "Format err";
-  for (int a = 1; a < req_args; a++) {
-    if (!is_valid_float_start(args[a]))
+  float sample[4] = {0};
+  for (int a = 1; a < nargs; a++) {
+    float ignored; // S12 and S22 are present in a full two-port row.
+    if (!snp_parse_ri(args[a], a < req_args ? &sample[a - 1] : &ignored))
       return "Format err";
   }
   if (st->count >= SWEEP_POINTS_MAX)
@@ -1635,15 +1699,8 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
     if (freq != validated) return "Format err";
     if (st->count == 0)
       invalidate_sweep_capture();
-    measured[0][st->count][0] = my_atof(args[1]);
-    measured[0][st->count][1] = my_atof(args[2]);
-    if (format == FMT_S2P_FILE) {
-      measured[1][st->count][0] = my_atof(args[3]);
-      measured[1][st->count][1] = my_atof(args[4]);
-    } else {
-      measured[1][st->count][0] = 0.0f;
-      measured[1][st->count][1] = 0.0f;
-    }
+    memcpy(measured[0][st->count], sample, sizeof(measured[0][0]));
+    memcpy(measured[1][st->count], sample + 2, sizeof(measured[1][0]));
   } else {
     memcpy(snp_grid_row(st->count), &freq, sizeof(freq));
   }
@@ -1676,7 +1733,8 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
         if (err) return err;
       }
       else if (c == '!') comment = true;
-      else if (comment || (c < 0x20 && c != '\t')) continue;
+      else if (comment) continue;
+      else if (c < 0x20 && c != '\t') return "Format err";
       else if (j < line_size - 1) line[j++] = (char)c;
       else return "Format err";
     }
