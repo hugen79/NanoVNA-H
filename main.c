@@ -1558,9 +1558,18 @@ touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
   return TOUCHSTONE_READY;
 }
 
-void remeasure_after_import_error(void) {
+bool sweep_capture_is_frozen(void) {
+  return (capture_flags & CAPTURE_FROZEN) != 0;
+}
+
+void remeasure_import_grid(bool frozen) {
   reacquire_sweep();
-  restore_domain_mode();
+  // Host scans and Touchstone imports retain frequency samples even when the
+  // time-display option is selected. Recreate the same exportable grid.
+  if (frozen)
+    capture_flags |= CAPTURE_FROZEN;
+  else
+    restore_domain_mode();
   request_to_redraw(REDRAW_PLOT);
 }
 

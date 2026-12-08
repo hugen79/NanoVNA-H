@@ -181,6 +181,7 @@ static int     g_sd_write_calls = 0;
 static int     g_sd_short_read_on_call = -1;
 static int     g_sd_read_calls = 0;
 static int     g_media_limit = -1;
+static int     g_mounts, g_unmounts;
 static bool    g_rewound, g_import_file_open, g_fault_eof;
 static bool    g_probe_admission;
 static int     g_flash_writes;
@@ -200,6 +201,7 @@ static void reset_sd_mock(void) {
   g_sd_short_read_on_call = -1;
   g_sd_read_calls = 0;
   g_media_limit = -1;
+  g_mounts = g_unmounts = 0;
   g_rewound = g_import_file_open = g_fault_eof = false;
   g_probe_admission = false;
   g_browser_fixture = NULL;
@@ -275,7 +277,15 @@ void lcd_set_flip(bool f) { (void)f; }
 void lcd_drawstring_size(const char *s, int x, int y, uint8_t sz) { (void)s; (void)x; (void)y; (void)sz; }
 
 DSTATUS disk_initialize(BYTE pdrv) { (void)pdrv; return 0; }
-FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) { (void)fs; (void)path; (void)opt; return FR_OK; }
+FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) {
+  (void)path; (void)opt;
+  if (fs) g_mounts++;
+  else {
+    g_unmounts++;
+    g_import_file_open = false;
+  }
+  return FR_OK;
+}
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
   (void)fp; (void)path;
   if (g_sd_open_res != FR_OK) return g_sd_open_res;
@@ -345,7 +355,11 @@ FRESULT f_lseek(FIL *fp, FSIZE_t ofs) {
   g_sd_pos = (size_t)ofs;
   return FR_OK;
 }
-FRESULT f_close(FIL *fp) { (void)fp; g_import_file_open = false; return g_sd_close_res; }
+FRESULT f_close(FIL *fp) {
+  (void)fp;
+  if (g_sd_close_res == FR_OK) g_import_file_open = false;
+  return g_sd_close_res;
+}
 FRESULT f_opendir(DIR *dp, const TCHAR *p) {
   (void)dp; (void)p;
   g_dir_entry_returned = false;
@@ -1071,6 +1085,49 @@ static void test_snp_media_error_recovery(void) {
   }
 }
 
+static void test_frozen_grid_after_partial_snp(void) {
+  char file[4096];
+  size_t len = build_snp_text(file, sizeof(file), 51, "\n", true, false, false);
+  for (int prior_import = 0; prior_import <= 1; prior_import++) {
+    reset_host_state();
+    set_domain_mode(DOMAIN_TIME);
+    g_inject_sample = true;
+    if (prior_import) {
+      sd_load_bytes(file, len);
+      open_import(FMT_S1P_FILE, "PRIOR.S1P");
+    } else {
+      char *args[] = {"7500000", "7500000", "1", "7"};
+      cmd_scan(4, args);
+    }
+    unsigned points = sweep_points;
+    CHECK(points == (prior_import ? 51u : 1u));
+    freq_t start = getFrequency(0);
+    sd_load_bytes(file, len);
+    g_media_limit = 256;
+    g_sd_close_res = FR_DISK_ERR; // the failed close retains the file object until unmount
+    g_mock_s11[0] = 0.625f; g_mock_s11[1] = -0.25f;
+    g_mock_s21[0] = 0.375f; g_mock_s21[1] = -0.5f;
+    int samples = g_sweep_sample_calls;
+    open_import(FMT_S1P_FILE, "BROKEN.S1P");
+    CHECK(g_unmounts == 1 && g_mounts == 1);
+    CHECK(strstr(g_lcd_log, "remeasured") && strstr(g_lcd_log, "SD close failed"));
+    CHECK(getFrequency(0) == start && sweep_points == points && !(sweep_mode & SWEEP_ENABLE));
+    CHECK((props_mode & DOMAIN_MODE) == DOMAIN_TIME && g_fft_calls == 0);
+    CHECK(g_sweep_sample_calls == samples + 2 * (int)points);
+    for (unsigned i = 0; i < points; i++) {
+      CHECK(fabsf(measured[0][i][0] - 0.625f) < 1e-6f && fabsf(measured[1][i][1] + 0.5f) < 1e-6f);
+    }
+    // A new stimulus would yield different samples. The recovered grid must re-export as held.
+    samples = g_sweep_sample_calls;
+    g_mock_s11[0] = 0.875f;
+    reset_sd_mock();
+    ui_save_file("recovered", FMT_S2P_FILE);
+    g_sd_buf[g_sd_size] = '\0';
+    CHECK(strstr((char *)g_sd_buf, "0.625000000 -0.250000000  0.375000000 -0.500000000"));
+    CHECK(g_sweep_sample_calls == samples && g_fft_calls == 0);
+  }
+}
+
 static void test_cal_media_error_recovery(void) {
   reset_host_state();
   properties_t file = current_props;
@@ -1086,7 +1143,7 @@ static void test_cal_media_error_recovery(void) {
     frequency0 = 1111111u; // unsaved live change
     update_frequencies();
     props_mode |= DOMAIN_TIME;
-    sweep_mode |= SWEEP_ENABLE;
+    if (i != 1) sweep_mode |= SWEEP_ENABLE; // leave the slot-recall case paused
     sd_load_bytes(&file, sizeof(file));
     g_media_limit = failures[i];
     g_inject_sample = true;
@@ -1094,7 +1151,7 @@ static void test_cal_media_error_recovery(void) {
     int writes = g_flash_writes;
     open_import(FMT_CAL_FILE, "TEST.CAL");
     CHECK(strstr(g_lcd_log, "Read err") && g_flash_writes == writes && g_sd_write_calls == 0);
-    CHECK((props_mode & DOMAIN_TIME) && (sweep_mode & SWEEP_ENABLE));
+    CHECK((props_mode & DOMAIN_TIME) && !!(sweep_mode & SWEEP_ENABLE) == (i != 1));
     if (i == 0) {
       CHECK(frequency0 == 1111111u && g_sweep_sample_calls == 0);
     } else {
@@ -1108,9 +1165,38 @@ static void test_cal_media_error_recovery(void) {
       }
     }
     CHECK(getFrequency(0) == frequency0);
-    g_media_limit = -1;
+    // Load another grid after recovery. Legacy CRC warnings still represent a
+    // committed CAL, including when the read-only file subsequently fails to close.
+    properties_t next = file;
+    if (i == 2) next._mode |= DOMAIN_TIME;
+    next.checksum = properties_checksum(&next);
+    if (i == 1) next.checksum ^= 1;
+    sd_load_bytes(&next, sizeof(next));
+    if (i != 0) g_sd_close_res = FR_DISK_ERR;
+    reset_lcd_capture();
+    g_mock_s11[0] = -.375f; g_mock_s21[1] = .625f;
+    int prev_samples = g_sweep_sample_calls;
+    int prev_fft = g_fft_calls;
     open_import(FMT_CAL_FILE, "TEST.CAL");
-    CHECK(getFrequency(0) == 5000000u && sweep_points == 51);
+    CHECK(getFrequency(0) == 5000000u && getFrequency(50) == next._frequency1 && sweep_points == 51);
+    CHECK(p_sweep == 51 && g_sweep_sample_calls == prev_samples + 102);
+    CHECK(!!(sweep_mode & SWEEP_ENABLE) == (i != 1));
+    CHECK(!!(props_mode & DOMAIN_TIME) == (i == 2));
+    CHECK(g_flash_writes == writes && g_sd_write_calls == 0);
+    CHECK(g_mounts == 1 && g_unmounts == (i != 0));
+    if (i != 0) CHECK(strstr(g_lcd_log, "SD close failed"));
+    if (i == 1) CHECK(strstr(g_lcd_log, "Bad CRC! Loaded"));
+    if (i == 2) {
+      CHECK(strstr(g_lcd_log, "File loaded") && g_fft_calls == prev_fft + 2);
+      CHECK(measured[0][0][0] == 9.0f);
+    } else {
+      CHECK(g_fft_calls == prev_fft);
+      for (unsigned j = 0; j < sweep_points; j++)
+        CHECK(fabsf(measured[0][j][0] + .375f) < 1e-6f && fabsf(measured[1][j][1] - .625f) < 1e-6f);
+    }
+    g_sd_close_res = FR_OK;
+    open_import(FMT_CAL_FILE, "TEST.CAL");
+    CHECK(g_mounts == 2 && g_unmounts == (i != 0));
   }
 }
 
@@ -1269,6 +1355,7 @@ int main(void) {
   test_syn26_cal_checksum_and_load_cal();
   test_busy_import_and_first_read_error();
   test_snp_media_error_recovery();
+  test_frozen_grid_after_partial_snp();
   test_cal_media_error_recovery();
   test_touchstone_units();
   test_syn27_line_readers_and_snp_validation();

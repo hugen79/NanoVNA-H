@@ -1991,6 +1991,8 @@ static void sanitize_loaded_props(void) {
   }
 }
 
+static const char cal_crc_warning[] = "Bad CRC! Loaded";
+
 static FILE_LOAD_CALLBACK(load_cal) {
   (void)format;
   if (fno->fsize != sizeof(current_props))
@@ -2060,7 +2062,7 @@ static FILE_LOAD_CALLBACK(load_cal) {
   load_properties(NO_SAVE_SLOT);
   // Accept structurally valid legacy .cal files with a stale checksum, with a warning
   if (calc_crc != file_crc)
-    return "Bad CRC! Loaded";
+    return cal_crc_warning;
   return NULL;
 }
 

@@ -100,7 +100,7 @@ static FRESULT sd_open_dir(DIR* dp, const TCHAR* path, const TCHAR* pattern) {
   return f_opendir(dp, path);
 }
 
-static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
+static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out, const char **detail_out) {
   DIR dj;
   int cnt = sel;
   if (sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) return false;
@@ -117,16 +117,26 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
   lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
   if (f_open(fs_file, fno->fname, FA_READ) != FR_OK) return false;
   uint8_t display_domain = props_mode & (DOMAIN_MODE | TD_FUNC | TD_WINDOW);
+  bool cal_file = keypad_mode == FMT_CAL_FILE;
+  bool frozen = !cal_file && sweep_capture_is_frozen();
   *error_out = load(fs_file, fno, keypad_mode);
-  f_close(fs_file);
-  if (*error_out == partial_import) {
+  bool partial = *error_out == partial_import;
+  bool cal_loaded = cal_file && (*error_out == NULL || *error_out == cal_crc_warning);
+  if (f_close(fs_file) != FR_OK) {
+    // FatFs can retain the object when close fails. Detach the volume before
+    // using its shared LCD storage. The next browser operation mounts afresh.
+    f_mount(NULL, "", 0);
+    *detail_out = "SD close failed";
+    if (!*error_out) *error_out = "File loaded";
+  }
+  if (partial) {
     *error_out = "Read err: remeasured";
-    if (keypad_mode == FMT_CAL_FILE) {
+    if (cal_file) {
       *error_out = restore_after_cal_read_error(display_domain)
                    ? "Read err: slot restored" : "Read err: uncalibrated";
     }
-    remeasure_after_import_error();
   }
+  if (partial || cal_loaded) remeasure_import_grid(frozen);
   return true;
 }
 
@@ -139,16 +149,16 @@ static void browser_open_file(int sel) {
     return;
   }
   browser_mode &= ~BROWSER_IMPORT_RETRY;
+repeat:
   shell_ui_claim(SWEEP_UI_BUSY);
   if (f_mount(fs_volume, "", 1) != FR_OK) {
     shell_ui_release_sd();
     if (importing) end_measurement_io();
     return;
   }
-repeat:
-  shell_ui_claim(SWEEP_UI_BUSY);
   const char *error = NULL;
-  bool loaded = browser_run_file_io(sel, &fno, &error);
+  const char *detail = fno.fname;
+  bool loaded = browser_run_file_io(sel, &fno, &error, &detail);
   if (importing) end_measurement_io();
   shell_ui_release_sd();
   if (!loaded) return;
@@ -156,7 +166,7 @@ repeat:
   bool need_continue = file_opt[keypad_mode].opt & FILE_OPT_CONTINUE;
   if (error) {
     lcd_clear_screen();
-    ui_message_box(error, fno.fname, need_continue ? 100 : 2000);
+    ui_message_box(error, detail, need_continue ? 100 : 2000);
   }
   if (!need_continue) return;
 

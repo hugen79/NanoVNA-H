@@ -382,7 +382,8 @@ int  load_properties(uint32_t id);
 bool restore_after_cal_read_error(uint8_t display_domain);
 bool try_begin_measurement_io(void);
 void end_measurement_io(void);
-void remeasure_after_import_error(void);
+bool sweep_capture_is_frozen(void);
+void remeasure_import_grid(bool frozen);
 
 #ifdef __USE_BACKUP__
 void update_backup_data(void);
