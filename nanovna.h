@@ -410,11 +410,15 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 #define SWEEP_ONCE      0x02
 #define SWEEP_SCAN_GRID 0x04
 #define SWEEP_BINARY    0x08
+#define SWEEP_REMOTE_MODAL 0x10
 #define SWEEP_UI_BUSY   0x20
 #define SWEEP_REMOTE    0x40
 #define SWEEP_UI_MODE   0x80
 
 extern  uint8_t sweep_mode;
+void shell_ui_claim(uint8_t flag);
+void shell_ui_release_sd(void);
+void ui_redraw_after_flip(void);
 extern const char *const info_about[];
 
 /*

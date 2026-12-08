@@ -227,6 +227,41 @@ static void measurementDataSmooth(uint16_t ch_mask){
 }
 #endif
 
+// The console sleeps on shell_thread until the owner finishes its callback.
+static void shell_wake_locked(msg_t result) {
+  osalThreadDequeueNextI(&shell_thread, result);
+  osalOsRescheduleS();
+}
+
+void shell_ui_claim(uint8_t flag) {
+  osalSysLock();
+  sweep_mode |= flag;
+  // A config command can have been queued during the preceding physical UI.
+  if (shell_function) {
+    shell_function = NULL;
+    shell_wake_locked(MSG_RESET);
+  }
+  osalSysUnlock();
+}
+
+static bool flip_redraw_pending;
+void ui_redraw_after_flip(void) {
+  if (sweep_mode & SWEEP_UI_BUSY)
+    flip_redraw_pending = true;
+  else
+    draw_all();
+}
+
+void shell_ui_release_sd(void) {
+  osalSysLock();
+  sweep_mode &= ~SWEEP_UI_BUSY;
+  osalSysUnlock();
+  if (flip_redraw_pending) {
+    flip_redraw_pending = false;
+    draw_all();
+  }
+}
+
 static inline void thread1_loop_step(void)
 {
   uint16_t mask = get_sweep_mask();
@@ -237,19 +272,22 @@ static inline void thread1_loop_step(void)
   } else {
     __WFI();
   }
-  // Run Shell command in sweep thread
+  // Consume the last queued command and enter UI ownership atomically.
+  osalSysLock();
   while (shell_function) {
-    shell_function(shell_nargs - 1, &shell_args[1]);
-    shell_function = 0;
-    osalSysLock();
-    osalThreadDequeueNextI(&shell_thread, MSG_OK);
-    osalOsRescheduleS();
+    vna_shellcmd_t fn = shell_function;
+    shell_function = NULL;
     osalSysUnlock();
+    fn(shell_nargs - 1, &shell_args[1]);
+    osalSysLock();
+    shell_wake_locked(MSG_OK);
   }
-  // Process UI inputs
-  sweep_mode|= SWEEP_UI_MODE;
+  sweep_mode |= SWEEP_UI_MODE;
+  osalSysUnlock();
   ui_process();
-  sweep_mode&=~SWEEP_UI_MODE;
+  osalSysLock();
+  sweep_mode &= ~(SWEEP_UI_MODE | SWEEP_REMOTE_MODAL);
+  osalSysUnlock();
   // Process collected data, calculate trace coordinates and plot only if scan completed
   if (capture_flags & CAPTURE_PENDING_DISPLAY) {
     capture_flags &= ~CAPTURE_PENDING_DISPLAY;
@@ -2982,9 +3020,9 @@ VNA_SHELL_FUNCTION(cmd_sd_list)
   }
   if (f_opendir(&dj, "") == FR_OK) {
     while (f_findnext(&dj, &fno) == FR_OK && fno.fname[0])
-    shell_printf("%s %u" VNA_SHELL_NEWLINE_STR, fno.fname, fno.fsize);
+      shell_printf("%s %u" VNA_SHELL_NEWLINE_STR, fno.fname, fno.fsize);
+    f_closedir(&dj);
   }
-  f_closedir(&dj);
 }
 
 VNA_SHELL_FUNCTION(cmd_sd_read)
@@ -3068,6 +3106,8 @@ typedef struct {
 #define CMD_RUN_IN_LOAD       8
 // Command may bypass CMD_WAIT_MUTEX in UI mode even while SWEEP_UI_BUSY is set
 #define CMD_RUN_IN_UI_ANYTIME 16
+// Preserve config's synchronous wait through ordinary physical UI screens.
+#define CMD_WAIT_FOR_UI 32
 
 static const VNAShellCommand commands[] =
 {
@@ -3088,9 +3128,9 @@ static const VNAShellCommand commands[] =
     {"time"        , cmd_time        , CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME},
 #endif
 #ifdef ENABLE_SD_CARD_COMMAND
-    {"sd_list"     , cmd_sd_list     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
-    {"sd_read"     , cmd_sd_read     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
-    {"sd_delete"   , cmd_sd_delete   , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
+    {"sd_list"     , cmd_sd_list     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
+    {"sd_read"     , cmd_sd_read     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
+    {"sd_delete"   , cmd_sd_delete   , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
 #endif
 #ifdef __VNA_ENABLE_DAC__
     {"dac"         , cmd_dac         , CMD_RUN_IN_LOAD},
@@ -3129,7 +3169,7 @@ static const VNAShellCommand commands[] =
     {"marker"      , cmd_marker      , CMD_RUN_IN_LOAD},
     {"edelay"      , cmd_edelay      , CMD_RUN_IN_LOAD},
     {"s21offset"   , cmd_s21offset   , CMD_RUN_IN_LOAD},
-    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI},
+    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
 #ifdef __VNA_MEASURE_MODULE__
     {"measure"     , cmd_measure     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
@@ -3145,7 +3185,7 @@ static const VNAShellCommand commands[] =
     {"smooth"      , cmd_smooth      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
 #ifdef ENABLE_CONFIG_COMMAND
-    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
+    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD|CMD_WAIT_FOR_UI},
 #endif
 #ifdef __USE_SERIAL_CONSOLE__
 #ifdef ENABLE_USART_COMMAND
@@ -3380,29 +3420,24 @@ static void VNAShell_executeLine(char *line)
   const VNAShellCommand *scp = VNAShell_parceLine(line);
   if (scp) {
     uint16_t cmd_flag = scp->flags;
-    // Skip wait mutex in UI mode only when SPI1/SD/sweep UI I/O is idle (or command is anytime-safe)
+    osalSysLock();
     if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode & SWEEP_UI_MODE) &&
         (!(sweep_mode & SWEEP_UI_BUSY) || (cmd_flag & CMD_RUN_IN_UI_ANYTIME)))
       cmd_flag &= ~CMD_WAIT_MUTEX;
-    if ((cmd_flag & CMD_WAIT_MUTEX) && (sweep_mode & SWEEP_UI_BUSY)) {
-      // Never park the sole shell thread while Thread1 holds SWEEP_UI_BUSY (e.g. load_cmd msg 0),
-      // or touch/release could never arrive to unblock Thread1.
-      shell_printf("err: busy" VNA_SHELL_NEWLINE_STR);
-      return;
-    }
-    // Break current sweep operation
-    if (scp->flags & CMD_BREAK_SWEEP) operation_requested|=OP_CONSOLE;
-    // Add function for run on sweep end or on break sweep
-    if (cmd_flag & CMD_WAIT_MUTEX) {
+    bool busy = (cmd_flag & CMD_WAIT_MUTEX) &&
+                ((sweep_mode & SWEEP_UI_BUSY) ||
+                 ((sweep_mode & SWEEP_UI_MODE) &&
+                  (!(cmd_flag & CMD_WAIT_FOR_UI) || (sweep_mode & SWEEP_REMOTE_MODAL))));
+    if (!busy && (cmd_flag & CMD_BREAK_SWEEP))
+      operation_requested |= OP_CONSOLE;
+    if (!busy && (cmd_flag & CMD_WAIT_MUTEX)) {
       shell_function = scp->sc_function;
-      // Wait execute command in sweep thread
-      osalSysLock();
-      osalThreadEnqueueTimeoutS(&shell_thread, TIME_INFINITE);
-      osalSysUnlock();
-//      do {
-//        chThdSleepMilliseconds(10);
-//      } while (shell_function);
-    } else
+      busy = osalThreadEnqueueTimeoutS(&shell_thread, TIME_INFINITE) != MSG_OK;
+    }
+    osalSysUnlock();
+    if (busy)
+      shell_printf("err: busy" VNA_SHELL_NEWLINE_STR);
+    else if (!(cmd_flag & CMD_WAIT_MUTEX))
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
 //  DEBUG_LOG(10, "ok");
   } else if (shell_nargs > 0 && shell_nargs <= ARRAY_COUNT(shell_args) && *shell_args[0]) // unknown command (not empty), ignore <CR>
@@ -3426,11 +3461,11 @@ void VNAShell_executeCMDLine(char *line) {
 #error "Need enable SD card support __USE_SD_CARD__ in nanovna.h, for use __SD_CARD_LOAD__"
 #endif
 bool sd_card_load_config(void){
-  sweep_mode |= SWEEP_UI_BUSY;
+  shell_ui_claim(SWEEP_UI_BUSY);
   // Mount card
   if (f_mount(fs_volume, "", 1) != FR_OK ||
       f_open(fs_file, "config.ini", FA_OPEN_EXISTING | FA_READ) != FR_OK) {
-    sweep_mode &= ~SWEEP_UI_BUSY;
+    shell_ui_release_sd();
     return FALSE;
   }
 
@@ -3466,7 +3501,7 @@ bool sd_card_load_config(void){
     VNAShell_executeCMDLine(line);
   }
   f_close(fs_file);
-  sweep_mode &= ~SWEEP_UI_BUSY;
+  shell_ui_release_sd();
   return TRUE;
 }
 #endif

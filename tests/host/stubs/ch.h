@@ -20,6 +20,7 @@ typedef uint32_t tprio_t;
 #define FALSE 0
 #define TRUE 1
 #define MSG_OK ((msg_t)0)
+#define MSG_RESET ((msg_t)-2)
 #define TIME_INFINITE ((systime_t)-1)
 #define NORMALPRIO 64
 #define CH_CFG_ST_FREQUENCY 100000u

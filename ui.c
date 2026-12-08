@@ -410,6 +410,8 @@ void remote_touch_set(uint16_t state, int16_t x, int16_t y) {
     if (y != -1) last_touch_y = y;
   }
   osalSysUnlock();
+  if (state == REMOTE_PRESS && (sweep_mode & SWEEP_UI_MODE))
+    shell_ui_claim(SWEEP_REMOTE_MODAL);
   handle_touch_interrupt();
 }
 #endif
@@ -1092,7 +1094,7 @@ void apply_VNA_mode(uint16_t idx, vna_mode_ops operation) {
 #ifdef __FLIP_DISPLAY__
     case VNA_MODE_FLIP_DISPLAY:
       lcd_set_flip(VNA_MODE(VNA_MODE_FLIP_DISPLAY));
-      draw_all();
+      ui_redraw_after_flip();
     break;
 #endif
   }
@@ -2136,7 +2138,7 @@ static void ui_save_file(char *name, uint8_t format) {
   char fs_filename[FF_LFN_BUF];
   file_save_cb_t save = file_opt[format].save;
   if (save == NULL) return;
-  sweep_mode |= SWEEP_UI_BUSY;
+  shell_ui_claim(SWEEP_UI_BUSY);
   // For screenshot need back to normal mode and redraw screen before capture!!
   // Redraw use spi_buffer so need do it before any file ops
   if (ui_mode != UI_NORMAL && (file_opt[format].opt & FILE_OPT_REDRAW)) {
@@ -2176,7 +2178,7 @@ static void ui_save_file(char *name, uint8_t format) {
     restore_domain_mode();
     request_to_redraw(REDRAW_PLOT);
   }
-  sweep_mode &= ~SWEEP_UI_BUSY;
+  shell_ui_release_sd();
   if (keyboard_temp == 1) toggle_sweep();
   ui_message_box("SD CARD SAVE", message, 2000);
   request_to_redraw(REDRAW_AREA|REDRAW_FREQUENCY);
@@ -4006,6 +4008,12 @@ static void ui_process_touch(void) {
   int status = touch_check();
   if (status == EVT_TOUCH_PRESSED || status == EVT_TOUCH_DOWN) {
     touch_position(&touch_x, &touch_y);
+#ifdef __REMOTE_DESKTOP__
+    // A press can arrive before Thread1 enters the UI. Its handler may wait
+    // for the same console to deliver the next touch or release.
+    if (touch_remote != REMOTE_NONE)
+      shell_ui_claim(SWEEP_REMOTE_MODAL);
+#endif
     ui_handler[ui_mode].touch(touch_x, touch_y);
   }
 }

@@ -101,6 +101,11 @@ const uint8_t numfont16x22[20 * 11] = {0};
 
 static int g_sys_lock_depth = 0;
 static int g_enqueue_calls = 0;
+static void (*g_while_parked)(void);
+static msg_t g_wake_result;
+static bool g_touch_during_transfer;
+static unsigned g_transfer_bytes, g_draw_calls;
+static bool g_file_open;
 static bool g_preempt_shell_on_sleep = false;
 static bool g_preempt_seen_nonnull_stream = false;
 static int g_preempt_shell_calls = 0;
@@ -123,8 +128,25 @@ static int g_msg0_dismiss_calls = 0;
 
 void osalSysLock(void) { g_sys_lock_depth++; }
 void osalSysUnlock(void) { CHECK(g_sys_lock_depth > 0); g_sys_lock_depth--; }
-void osalThreadDequeueNextI(threads_queue_t *tqp, msg_t msg) { (void)tqp; (void)msg; }
-msg_t osalThreadEnqueueTimeoutS(threads_queue_t *tqp, systime_t time) { (void)tqp; (void)time; g_enqueue_calls++; return MSG_OK; }
+void osalThreadDequeueNextI(threads_queue_t *tqp, msg_t msg) {
+  (void)tqp;
+  CHECK(g_sys_lock_depth == 1);
+  g_wake_result = msg;
+}
+msg_t osalThreadEnqueueTimeoutS(threads_queue_t *tqp, systime_t time) {
+  (void)tqp; (void)time;
+  CHECK(g_sys_lock_depth == 1);
+  g_enqueue_calls++;
+  if (!g_while_parked) return MSG_OK;
+  g_wake_result = 99;
+  osalSysUnlock();
+  g_current_thread = &host_thread_ui;
+  g_while_parked();
+  g_current_thread = &host_thread_shell;
+  osalSysLock();
+  CHECK(g_wake_result != 99);
+  return g_wake_result;
+}
 void osalOsRescheduleS(void) {}
 int usbGetDriverStateI(void *usbp) { (void)usbp; return USB_ACTIVE; }
 void sduDisconnectI(SerialUSBDriver *sdup) { (void)sdup; }
@@ -185,6 +207,14 @@ void chThdSleepMilliseconds(uint32_t ms) {
 size_t streamWrite(void *s, const void *b, size_t n) {
   (void)b;
   CHECK(s != NULL); // Real ChibiOS dereferences s->vmt; NULL triggers HardFault
+  if (g_touch_during_transfer) {
+    CHECK(g_current_thread == &host_thread_ui);
+    CHECK(!(sweep_mode & SWEEP_UI_MODE));
+    CHECK(g_file_open);
+    if (!g_transfer_bytes) handle_touch_interrupt();
+    else CHECK(n == strlen(g_sd_text) && !memcmp(b, g_sd_text, n));
+    g_transfer_bytes += n;
+  }
   g_stream_write_calls++;
   return n;
 }
@@ -232,7 +262,10 @@ int plot_printf(char *str, int len, const char *fmt, ...) { (void)fmt; if (str &
 int plot_printf_dot(char *str, int len, const char *fmt, ...) { (void)fmt; if (str && len > 0) { snprintf(str, (size_t)len, "1000 0.5 0.1\r\n"); return (int)strlen(str); } return 0; }
 void plot_set_measure_mode(uint8_t m) { (void)m; }
 uint16_t plot_get_measure_channels(void) { return 0; }
-void draw_all(void) {}
+void draw_all(void) {
+  CHECK(!g_file_open);
+  g_draw_calls++;
+}
 void request_to_redraw(uint16_t m) { (void)m; }
 void request_battery_redraw(void) {}
 void request_to_draw_cells_behind_menu(void) {}
@@ -252,11 +285,12 @@ uint8_t getStoredTraces(void) { return 0; }
 float groupdelay_from_array(int i, const float *v) { (void)i; (void)v; return 0.0f; }
 float real_cable_len = 0.0f;
 void fft(float array[][2], const uint8_t dir) { (void)array; (void)dir; }
+float vna_cbrtf(float v) { return cbrtf(v); }
 void dsp_process(audio_sample_t *c, size_t l) { (void)c; (void)l; }
 
 DSTATUS disk_initialize(BYTE p) { (void)p; return 0; }
 FRESULT f_mount(FATFS *fs, const TCHAR *p, BYTE o) { (void)fs; (void)p; (void)o; g_sd_busy_at_mount = sweep_mode & SWEEP_UI_BUSY; return g_mount_res; }
-FRESULT f_open(FIL *fp, const TCHAR *p, BYTE m) { (void)fp; (void)p; (void)m; g_sd_pos = 0; g_sd_busy_at_open = sweep_mode & SWEEP_UI_BUSY; return g_open_res; }
+FRESULT f_open(FIL *fp, const TCHAR *p, BYTE m) { (void)fp; (void)p; (void)m; g_file_open = g_open_res == FR_OK; g_sd_pos = 0; g_sd_busy_at_open = sweep_mode & SWEEP_UI_BUSY; return g_open_res; }
 FRESULT f_read(FIL *fp, void *b, UINT btr, UINT *br) {
   (void)fp;
   g_sd_busy_at_read = sweep_mode & SWEEP_UI_BUSY;
@@ -284,7 +318,7 @@ FRESULT f_write(FIL *fp, const void *b, UINT btw, UINT *bw) {
   return FR_OK;
 }
 FRESULT f_lseek(FIL *fp, FSIZE_t ofs) { (void)fp; (void)ofs; return FR_OK; }
-FRESULT f_close(FIL *fp) { (void)fp; g_sd_busy_at_close = sweep_mode & SWEEP_UI_BUSY; return FR_OK; }
+FRESULT f_close(FIL *fp) { (void)fp; g_file_open = false; g_sd_busy_at_close = sweep_mode & SWEEP_UI_BUSY; return FR_OK; }
 FRESULT f_opendir(DIR *dp, const TCHAR *p) { (void)dp; (void)p; g_dir_pos = 0; g_sd_busy_at_opendir = sweep_mode & SWEEP_UI_BUSY; return g_opendir_res; }
 FRESULT f_closedir(DIR *dp) { (void)dp; g_sd_busy_at_closedir = sweep_mode & SWEEP_UI_BUSY; return FR_OK; }
 FRESULT f_readdir(DIR *dp, FILINFO *fno) {
@@ -365,6 +399,9 @@ static void reset_wi12_state(void) {
   shell_function = NULL;
   g_sys_lock_depth = 0;
   g_enqueue_calls = 0;
+  g_while_parked = NULL;
+  g_touch_during_transfer = g_file_open = false;
+  g_transfer_bytes = g_draw_calls = 0;
   g_preempt_shell_on_sleep = false;
   g_preempt_seen_nonnull_stream = false;
   g_preempt_shell_calls = 0;
@@ -588,7 +625,57 @@ static void test_load_cmd_msg0_unblocked_by_remote_touch(void) {
   printf("PASS: WI-12 load_cmd msg 0 rejects capture/sd_list/cal with err: busy and unblocks on remote touch\n");
 }
 
+static void begin_file_work(void) {
+  shell_ui_claim(SWEEP_UI_BUSY);
+  shell_ui_release_sd();
+}
+
+static void test_workspace_handoff(void) {
+  reset_wi12_state();
+  sweep_mode = 0;
+  g_while_parked = thread1_loop_step;
+  g_touch_during_transfer = true;
+  g_sd_text = "known file contents";
+  char read[] = "sd_read test";
+  VNAShell_executeLine(read);
+  CHECK(g_wake_result == MSG_OK && !g_file_open);
+  CHECK(g_transfer_bytes == sizeof(uint32_t) + strlen(g_sd_text));
+  CHECK(operation_requested == OP_NONE && g_draw_calls == 1);
+
+  // A pending config is released for retry if the UI enters file I/O.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  g_while_parked = begin_file_work;
+  char cfg[] = "config flip 1";
+  VNAShell_executeLine(cfg);
+  CHECK(g_wake_result == MSG_RESET && shell_function == NULL);
+  CHECK(!strcmp(g_shell_out, "err: busy\r\n"));
+  CHECK(g_draw_calls == 0);
+
+  // A remote interaction leaves the console available for release/retry.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  remote_touch_set(REMOTE_PRESS, 100, 100);
+  char query[] = "config";
+  VNAShell_executeLine(query);
+  CHECK(g_enqueue_calls == 0 && !strcmp(g_shell_out, "err: busy\r\n"));
+  char release[] = "release";
+  VNAShell_executeLine(release);
+  CHECK(g_enqueue_calls == 0);
+  thread1_loop_step();
+  CHECK(!(sweep_mode & SWEEP_REMOTE_MODAL));
+
+  // A flip inside a script flushes the full draw only after file closure.
+  reset_wi12_state();
+  config._vna_mode &= ~(1u << VNA_MODE_FLIP_DISPLAY);
+  g_sd_text = "config flip 1\nedelay s21 55\n";
+  CHECK(sd_card_load_config());
+  CHECK(g_draw_calls == 1 && !g_file_open && !flip_redraw_pending);
+  CHECK(fabsf(current_props._electrical_delay[1] - 55e-12f) < 1e-18f);
+}
+
 int main(void) {
+  test_workspace_handoff();
   test_shell_stream_and_args_concurrency();
   test_ui_busy_mutex_and_sd_hooks();
   test_remote_touch_concurrency();

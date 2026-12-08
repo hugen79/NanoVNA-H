@@ -122,16 +122,16 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
 static void browser_open_file(int sel) {
   FILINFO fno;
   if ((uint16_t)sel >= file_count) return;
-  sweep_mode |= SWEEP_UI_BUSY;
+  shell_ui_claim(SWEEP_UI_BUSY);
   if (f_mount(fs_volume, "", 1) != FR_OK) {
-    sweep_mode &= ~SWEEP_UI_BUSY;
+    shell_ui_release_sd();
     return;
   }
 repeat:
-  sweep_mode |= SWEEP_UI_BUSY;
+  shell_ui_claim(SWEEP_UI_BUSY);
   const char *error = NULL;
   bool loaded = browser_run_file_io(sel, &fno, &error);
-  sweep_mode &= ~SWEEP_UI_BUSY;
+  shell_ui_release_sd();
   if (!loaded) return;
   // Check, need continue load next or previous file
   bool need_continue = file_opt[keypad_mode].opt & FILE_OPT_CONTINUE;
@@ -178,11 +178,11 @@ static void browser_draw_buttons(void) {
 static void browser_draw_page(int page) {
   FILINFO fno;
   DIR dj;
-  sweep_mode |= SWEEP_UI_BUSY;
+  shell_ui_claim(SWEEP_UI_BUSY);
   // Mount SD card and open directory
   if (f_mount(fs_volume, "", 1) != FR_OK ||
       sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) {
-    sweep_mode &= ~SWEEP_UI_BUSY;
+    shell_ui_release_sd();
     ui_message_box("ERROR", "NO CARD", 2000);
     ui_mode_normal();
     return;
@@ -224,7 +224,7 @@ static void browser_draw_page(int page) {
 
   browser_draw_buttons();
   lcd_printf((LCD_WIDTH - FONT_STR_WIDTH(6)) / 2, LCD_HEIGHT - (FILE_BOTTOM_HEIGHT + FONT_STR_HEIGHT) / 2, "- %u | %u -", page, page_count);
-  sweep_mode &= ~SWEEP_UI_BUSY;
+  shell_ui_release_sd();
   return;
 }
 
