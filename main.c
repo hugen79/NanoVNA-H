@@ -148,6 +148,7 @@ static uint16_t p_sweep = 0;
 // Low two bits identify channels with complete frequency-domain data on the active grid.
 // A queued command or UI load may replace a sweep before the loop presents it.
 #define CAPTURE_PENDING_DISPLAY (1U << 2)
+#define CAPTURE_FROZEN          (1U << 3) // Preserve host scans and imported files on export.
 static uint8_t capture_flags;
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
@@ -393,7 +394,7 @@ void
 mark_imported_sweep(void)
 {
   // The S1P reader defines S21 as zero; the S2P reader supplies both channels.
-  capture_flags = SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+  capture_flags = CAPTURE_FROZEN | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   p_sweep = sweep_points;
 }
 
@@ -1545,15 +1546,15 @@ void reacquire_sweep(void)
 
 touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
 {
+  bool has_channels = (capture_flags & required_channels) == required_channels;
+  if (capture_flags & CAPTURE_FROZEN)
+    return has_channels ? TOUCHSTONE_READY : TOUCHSTONE_MISSING_CHANNEL;
   if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) {
     reacquire_sweep();
     return TOUCHSTONE_RESTORE_TIME;
   }
-  if ((capture_flags & required_channels) != required_channels) {
-    if (sweep_mode & SWEEP_SCAN_GRID)
-      return TOUCHSTONE_MISSING_CHANNEL;
+  if (!has_channels)
     reacquire_sweep();
-  }
   return TOUCHSTONE_READY;
 }
 
@@ -1629,6 +1630,7 @@ VNA_SHELL_FUNCTION(cmd_scan)
   set_frequencies(start, stop, points);
   if (sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE))
     sweep(false, sweep_ch);
+  capture_flags |= CAPTURE_FROZEN; // A frequency-only scan freezes a grid with no defined channels.
   pause_sweep();
   // Output data after if set (faster data receive)
   if (mask) {

@@ -475,26 +475,28 @@ static void test_syn22_data_and_snp_domain_time(void) {
   cmd_data(shell_nargs - 1, &shell_args[1]);
   CHECK(strstr(g_shell_out, "0.250000000 -0.500000000") != NULL);
 
-  // NANOVNAH-12: Touchstone export in DOMAIN_TIME captures one untransformed frequency sweep
-  // Isolate DOMAIN_TIME by starting with a completed sweep (p_sweep == sweep_points)
+  // The paused UI holds a completed time-domain trace. Save takes a fresh frequency sweep.
   reset_host_state();
   props_mode = DOMAIN_TIME;
-  p_sweep = sweep_points;
   g_inject_sample = true;
-  g_mock_s11[0] = 0.25f;  g_mock_s11[1] = -0.5f;
+  g_mock_s11[0] = 0.75f;  g_mock_s11[1] = -0.5f;
   g_mock_s21[0] = 0.125f; g_mock_s21[1] = 0.375f;
-  for (uint16_t i = 0; i < sweep_points; i++) {
-    measured[0][i][0] = 99.0f;
-    measured[0][i][1] = -99.0f;
-  }
+  sweep_mode = SWEEP_ENABLE;
+  operation_requested = OP_NONE;
+  for (int i = 0; i < MARKERS_MAX; i++)
+    markers[i].enabled = false;
+  thread1_loop_step();
+  pause_sweep();
+  CHECK(g_sweep_sample_calls == sweep_points * 2 && g_fft_calls == 2);
+  CHECK(measured[0][0][0] == 9.0f); // Actual in-place output of the fixture FFT.
+  g_mock_s11[0] = 0.25f;
   ui_save_file("td", FMT_S1P_FILE);
-  CHECK(g_sweep_sample_calls == sweep_points * 2);
+  CHECK(g_sweep_sample_calls == sweep_points * 4);
   g_sd_buf[g_sd_size] = '\0';
   CHECK(strstr((const char *)g_sd_buf, "1000000  0.250000000 -0.500000000") != NULL);
-  CHECK(strstr((const char *)g_sd_buf, "99.") == NULL);
+  CHECK(strstr((const char *)g_sd_buf, "9.000000000") == NULL);
   // Restore time-domain transform afterward so paused LCD doesn't show raw frequency samples
-  CHECK(g_fft_calls > 0);
-  CHECK(fabsf(measured[0][0][0] - 0.25f) > 1.0f);
+  CHECK(g_fft_calls == 4 && measured[0][0][0] == 9.0f);
   CHECK((redraw_request & REDRAW_PLOT) != 0);
 
   // Loading an .s1p and re-saving MUST preserve loaded Touchstone data without running live sweep
@@ -505,6 +507,7 @@ static void test_syn22_data_and_snp_domain_time(void) {
     lpos += (size_t)snprintf(loaded_s1p + lpos, sizeof(loaded_s1p) - lpos, "%u 0.1 -0.2\n", 1000000u + (uint32_t)i * 1000000u);
   sd_load_bytes(loaded_s1p, lpos);
   FILINFO fno = { .fsize = (FSIZE_t)lpos };
+  set_domain_mode(DOMAIN_TIME);
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) == NULL);
   g_inject_sample = true;
   g_mock_s11[0] = 0.8f; g_mock_s11[1] = 0.9f;
@@ -516,6 +519,8 @@ static void test_syn22_data_and_snp_domain_time(void) {
   CHECK(strstr((const char *)g_sd_buf, "0.800000000") == NULL);
 
   ui_save_file("reexport", FMT_S2P_FILE);
+  CHECK(g_fft_calls == 0 && (props_mode & DOMAIN_MODE) == DOMAIN_TIME);
+  CHECK(fabsf(measured[0][0][0] - 0.1f) < 1e-6f);
   g_sd_buf[g_sd_size] = '\0';
   CHECK(g_sweep_sample_calls == 0);
   CHECK(strstr((char *)g_sd_buf, "1000000  0.100000000 -0.200000000  0.000000000  0.000000000") != NULL);
@@ -640,10 +645,24 @@ static void test_host_grid_td_export(void) {
   CHECK(g_fft_calls == 0 && g_sweep_sample_calls == 63);
   CHECK(measured[0][0][0] == -1.0f);
 
-  // TD save reacquires both channels on the temporary grid, interpolating its first point at 2 MHz.
-  ui_save_file("td-host", FMT_S2P_FILE);
-  CHECK(g_sweep_sample_calls == 105 && g_fft_calls == 2);
+  // A frozen host result is still frequency-domain data with the time display selected.
+  // Preserve its calibrated samples even if the DUT has since changed.
+  g_mock_s11[0] = 0.5f;
+  check_missing_scan_channel(FMT_S2P_FILE);
+  ui_save_file("td-host", FMT_S1P_FILE);
+  CHECK(g_sweep_sample_calls == 63 && g_fft_calls == 0);
   CHECK(strstr((char *)g_sd_buf, "2000000 -1.000000000") != NULL);
+  CHECK(measured[0][0][0] == -1.0f && (props_mode & DOMAIN_MODE) == DOMAIN_TIME);
+
+  char *both[] = {"2000000", "42000000", "21", "7"};
+  cmd_scan(4, both);
+  g_mock_s11[0] = 0.75f;
+  ui_save_file("td-host-both", FMT_S2P_FILE);
+  CHECK(g_sweep_sample_calls == 105 && g_fft_calls == 0);
+  CHECK(strstr((char *)g_sd_buf, "2000000 -0.500000000") != NULL);
+  both[3] = "1";
+  cmd_scan(4, both);
+  check_missing_scan_channel(FMT_S1P_FILE);
 }
 
 static void test_export_restores_td_on_io_error(void) {
