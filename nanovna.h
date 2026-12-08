@@ -341,7 +341,6 @@ bool cal_collect(uint16_t type);
 void cal_done(void);
 void cal_eterm_defaults(void);
 
-#define MAX_FREQ_TYPE 5
 enum stimulus_type {
   ST_START=0, ST_STOP, ST_CENTER, ST_CW, ST_SPAN, ST_STEP, ST_VAR
 };

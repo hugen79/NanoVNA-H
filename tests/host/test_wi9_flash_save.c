@@ -374,7 +374,9 @@ void lcd_clear_screen(void) {}
 void lcd_set_foreground(uint16_t fg) { (void)fg; }
 void lcd_set_background(uint16_t bg) { (void)bg; }
 void lcd_set_colors(uint16_t fg, uint16_t bg) { (void)fg; (void)bg; }
+#ifndef lcd_set_font
 void lcd_set_font(int type) { (void)type; }
+#endif
 void lcd_set_flip(bool f) { (void)f; }
 void lcd_drawstring_size(const char *s, int x, int y, uint8_t sz) { (void)s; (void)x; (void)y; (void)sz; }
 DSTATUS disk_initialize(BYTE pdrv) { (void)pdrv; return 0; }
@@ -648,7 +650,9 @@ static void test_callers_report_save_failures(void) {
 
 static void test_slot_usage(void) {
   char expected[40];
-  char *bad[] = {"7", "bad", "2junk", "4294967296", "0x", "-1", "0b2", ""};
+  char past_last[4];
+  snprintf(past_last, sizeof(past_last), "%d", SAVEAREA_MAX);
+  char *bad[] = {past_last, "bad", "2junk", "4294967296", "0x", "-1", "0b2", ""};
   reset_all(true);
   for (unsigned recall = 0; recall < 2; recall++) {
     vna_shellcmd_t cmd = recall ? cmd_recall : cmd_save;
@@ -666,8 +670,19 @@ static void test_slot_usage(void) {
     CHECK(strcmp(g_shell_out, expected) == 0);
   }
   CHECK(g_flash_sim.erase_ops == 0);
-  char *binary[] = {"+0b010"};
-  CHECK(shell_slot(1, binary) == 2);
+  CHECK(lastsaveid == NO_SAVE_SLOT);
+  char last[4];
+  snprintf(last, sizeof(last), "%d", SAVEAREA_MAX - 1);
+  char *valid[] = {last, "+0b010", "0o003", "0x04"};
+  const int slots[] = {SAVEAREA_MAX - 1, 2, 3, 4};
+  for (unsigned i = 0; i < ARRAY_COUNT(valid); i++) {
+    reset_shell();
+    cmd_save(1, &valid[i]);
+    CHECK(lastsaveid == slots[i] && g_shell_out[0] == '\0');
+    lastsaveid = NO_SAVE_SLOT;
+    cmd_recall(1, &valid[i]);
+    CHECK(lastsaveid == slots[i] && g_shell_out[0] == '\0');
+  }
 }
 
 int main(void) {
