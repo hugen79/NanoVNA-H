@@ -129,6 +129,7 @@ const uint8_t numfont16x22[20 * 11] = {0};
 static char g_shell_out[16384];
 static size_t g_shell_out_len = 0;
 static bool g_select_import_during_tx;
+static bool g_change_grid_during_write;
 static msg_t host_stream_put(void *ip, uint8_t b) {
   (void)ip;
   if (g_select_import_during_tx) {
@@ -318,6 +319,13 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
 }
 FRESULT f_write(FIL *fp, const void *b, UINT btw, UINT *bw) {
   (void)fp;
+  if (g_change_grid_during_write) {
+    g_change_grid_during_write = false;
+    char resume[] = "resume";
+    char save[] = "save 3";
+    VNAShell_executeLine(resume);
+    VNAShell_executeLine(save);
+  }
   if (g_sd_write_res != FR_OK) { if (bw) *bw = 0; return g_sd_write_res; }
   UINT n = btw;
   if (g_sd_short_write_on_call == g_sd_write_calls && n > 0)
@@ -419,7 +427,7 @@ void fft(float array[][2], const uint8_t dir) {
 void host_wfi_hook(void) {
   if (wait_count) {
     CHECK(!g_import_file_open);
-    if (g_browser_fixture) CHECK(import_exclusive);
+    if (g_browser_fixture) CHECK(measurement_io_active);
     if (g_inject_sample) {
       g_sweep_sample_calls++;
       const float *src = (g_current_chan == 0) ? g_mock_s11 : g_mock_s21;
@@ -573,7 +581,12 @@ static void test_scan_capture_channels(void) {
   CHECK(g_sweep_sample_calls == 63);
   CHECK(strstr(g_shell_out, "2000000 0.500000000 -0.500000000 ") == g_shell_out);
   check_missing_scan_channel(FMT_S2P_FILE);
+  reset_shell();
+  g_change_grid_during_write = true;
   ui_save_file("reflection", FMT_S1P_FILE);
+  CHECK(strcmp(g_shell_out, "err: busy\r\nerr: busy\r\n") == 0);
+  CHECK(sweep_points == 21 && getFrequency(20) == 42000000u);
+  CHECK(strstr((char *)g_sd_buf, "42000000  0.500000000 -0.500000000") != NULL);
   CHECK(g_sweep_sample_calls == 63);
   CHECK(strstr((char *)g_sd_buf, "2000000  0.500000000 -0.500000000") != NULL);
 
@@ -978,7 +991,7 @@ static void open_import(uint8_t format, const char *name) {
   browser_mode = 0;
   g_browser_fixture = name;
   browser_open_file(0);
-  CHECK(!import_exclusive && !g_import_file_open);
+  CHECK(!measurement_io_active && !g_import_file_open);
 }
 
 static void test_busy_import_and_first_read_error(void) {
@@ -995,7 +1008,7 @@ static void test_busy_import_and_first_read_error(void) {
   g_select_import_during_tx = true;
   char version[] = "version";
   VNAShell_executeLine(version);
-  CHECK(!g_select_import_during_tx && !direct_command_active && !import_exclusive);
+  CHECK(!g_select_import_during_tx && !direct_command_active && !measurement_io_active);
   CHECK(g_lcd_printf_calls == 0 && g_sd_read_calls == 0 && !g_import_file_open);
   ui_process();
   CHECK(strstr(g_lcd_log, "Busy. Retry") && !(browser_mode & BROWSER_IMPORT_RETRY));
@@ -1006,7 +1019,7 @@ static void test_busy_import_and_first_read_error(void) {
   g_sd_read_res = FR_DISK_ERR;
   browser_key_press(FILE_BUTTON_FILE);
   CHECK(ui_mode == UI_NORMAL && strstr(g_lcd_log, "Read err"));
-  CHECK(!import_exclusive && !g_import_file_open && g_sweep_sample_calls == 0);
+  CHECK(!measurement_io_active && !g_import_file_open && g_sweep_sample_calls == 0);
   CHECK(memcmp(measured, before, sizeof(before)) == 0 && !(sweep_mode & SWEEP_ENABLE));
   CHECK(memcmp(&current_props, &prior_props, sizeof(prior_props)) == 0);
   g_sd_read_res = FR_OK;

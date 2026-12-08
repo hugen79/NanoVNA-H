@@ -380,8 +380,8 @@ void toggle_sweep(void);
 bool restore_sweep_grid(void);
 int  load_properties(uint32_t id);
 bool restore_after_cal_read_error(uint8_t display_domain);
-bool try_begin_import(void);
-void end_import(void);
+bool try_begin_measurement_io(void);
+void end_measurement_io(void);
 void remeasure_after_import_error(void);
 
 #ifdef __USE_BACKUP__

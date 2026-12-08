@@ -123,22 +123,22 @@ extern void lcd_setBrightness(uint16_t b);
 
 uint8_t sweep_mode = SWEEP_ENABLE;
 
-// Imports replace live arrays in-place. A USB callback which runs directly on
-// the console can yield; exclude it in both arrival orders throughout import.
-static volatile bool import_exclusive;
+// The SD reader and writer need a stable measurement and grid. Direct USB
+// callbacks can change either across a yield, in either arrival order.
+static volatile bool measurement_io_active;
 static volatile bool direct_command_active;
 
-bool try_begin_import(void) {
+bool try_begin_measurement_io(void) {
   osalSysLock();
-  bool available = !import_exclusive && !direct_command_active;
-  if (available) import_exclusive = true;
+  bool available = !measurement_io_active && !direct_command_active;
+  if (available) measurement_io_active = true;
   osalSysUnlock();
   return available;
 }
 
-void end_import(void) {
+void end_measurement_io(void) {
   osalSysLock();
-  import_exclusive = false;
+  measurement_io_active = false;
   osalSysUnlock();
 }
 
@@ -257,7 +257,7 @@ static void shell_wake_locked(msg_t result) {
 void shell_ui_claim(uint8_t flag) {
   osalSysLock();
   sweep_mode |= flag;
-  // A config command can have been queued during the preceding physical UI.
+  // Release work queued during an ordinary UI pass before entering SD or a remote wait.
   if (shell_function) {
     shell_function = NULL;
     shell_wake_locked(MSG_RESET);
@@ -3152,8 +3152,8 @@ typedef struct {
 #define CMD_RUN_IN_LOAD       8
 // Command may bypass CMD_WAIT_MUTEX in UI mode even while SWEEP_UI_BUSY is set
 #define CMD_RUN_IN_UI_ANYTIME 16
-// Preserve config's synchronous wait through ordinary physical UI screens.
-#define CMD_WAIT_FOR_UI 32
+// These commands borrow the same scratch buffer as the display and SD card.
+#define CMD_USES_WORKSPACE 32
 
 static const VNAShellCommand commands[] =
 {
@@ -3174,9 +3174,9 @@ static const VNAShellCommand commands[] =
     {"time"        , cmd_time        , CMD_RUN_IN_UI|CMD_RUN_IN_UI_ANYTIME},
 #endif
 #ifdef ENABLE_SD_CARD_COMMAND
-    {"sd_list"     , cmd_sd_list     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
-    {"sd_read"     , cmd_sd_read     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
-    {"sd_delete"   , cmd_sd_delete   , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
+    {"sd_list"     , cmd_sd_list     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_USES_WORKSPACE},
+    {"sd_read"     , cmd_sd_read     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_USES_WORKSPACE},
+    {"sd_delete"   , cmd_sd_delete   , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_USES_WORKSPACE},
 #endif
 #ifdef __VNA_ENABLE_DAC__
     {"dac"         , cmd_dac         , CMD_RUN_IN_LOAD},
@@ -3215,7 +3215,7 @@ static const VNAShellCommand commands[] =
     {"marker"      , cmd_marker      , CMD_RUN_IN_LOAD},
     {"edelay"      , cmd_edelay      , CMD_RUN_IN_LOAD},
     {"s21offset"   , cmd_s21offset   , CMD_RUN_IN_LOAD},
-    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
+    {"capture"     , cmd_capture     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_USES_WORKSPACE},
 #ifdef __VNA_MEASURE_MODULE__
     {"measure"     , cmd_measure     , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
@@ -3231,7 +3231,7 @@ static const VNAShellCommand commands[] =
     {"smooth"      , cmd_smooth      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
 #ifdef ENABLE_CONFIG_COMMAND
-    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD|CMD_WAIT_FOR_UI},
+    {"config"      , cmd_config      , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #endif
 #ifdef __USE_SERIAL_CONSOLE__
 #ifdef ENABLE_USART_COMMAND
@@ -3470,10 +3470,10 @@ static void VNAShell_executeLine(char *line)
     if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode & SWEEP_UI_MODE) &&
         (!(sweep_mode & SWEEP_UI_BUSY) || (cmd_flag & CMD_RUN_IN_UI_ANYTIME)))
       cmd_flag &= ~CMD_WAIT_MUTEX;
-    bool busy = import_exclusive || ((cmd_flag & CMD_WAIT_MUTEX) &&
+    bool busy = measurement_io_active || ((cmd_flag & CMD_WAIT_MUTEX) &&
                 ((sweep_mode & SWEEP_UI_BUSY) ||
                  ((sweep_mode & SWEEP_UI_MODE) &&
-                  (!(cmd_flag & CMD_WAIT_FOR_UI) || (sweep_mode & SWEEP_REMOTE_MODAL)))));
+                  ((cmd_flag & CMD_USES_WORKSPACE) || (sweep_mode & SWEEP_REMOTE_MODAL)))));
     if (!busy && (cmd_flag & CMD_BREAK_SWEEP))
       operation_requested |= OP_CONSOLE;
     if (!busy && (cmd_flag & CMD_WAIT_MUTEX)) {

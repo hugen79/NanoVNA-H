@@ -134,7 +134,7 @@ static void browser_open_file(int sel) {
   FILINFO fno;
   if ((uint16_t)sel >= file_count) return;
   bool importing = keypad_mode == FMT_CAL_FILE || keypad_mode == FMT_S1P_FILE || keypad_mode == FMT_S2P_FILE;
-  if (importing && !try_begin_import()) {
+  if (importing && !try_begin_measurement_io()) {
     browser_mode |= BROWSER_IMPORT_RETRY;
     return;
   }
@@ -142,14 +142,14 @@ static void browser_open_file(int sel) {
   shell_ui_claim(SWEEP_UI_BUSY);
   if (f_mount(fs_volume, "", 1) != FR_OK) {
     shell_ui_release_sd();
-    if (importing) end_import();
+    if (importing) end_measurement_io();
     return;
   }
 repeat:
   shell_ui_claim(SWEEP_UI_BUSY);
   const char *error = NULL;
   bool loaded = browser_run_file_io(sel, &fno, &error);
-  if (importing) end_import();
+  if (importing) end_measurement_io();
   shell_ui_release_sd();
   if (!loaded) return;
   // Check, need continue load next or previous file
@@ -190,12 +190,12 @@ repeat:
 // The preceding USB command may be drawing or using SD. Give it time to
 // finish before using the shared LCD buffer to ask the operator to retry.
 static void browser_show_import_retry(void) {
-  if (!(browser_mode & BROWSER_IMPORT_RETRY) || ui_mode != UI_BROWSER || !try_begin_import()) return;
+  if (!(browser_mode & BROWSER_IMPORT_RETRY) || ui_mode != UI_BROWSER || !try_begin_measurement_io()) return;
   lcd_set_colors(LCD_MENU_TEXT_COLOR, LCD_MENU_COLOR);
   lcd_printf((LCD_WIDTH - FONT_STR_WIDTH(11)) / 2,
              LCD_HEIGHT - (FILE_BOTTOM_HEIGHT + FONT_STR_HEIGHT) / 2, "%s", "Busy. Retry");
   browser_mode &= ~BROWSER_IMPORT_RETRY;
-  end_import();
+  end_measurement_io();
 }
 
 static void browser_draw_buttons(void) {

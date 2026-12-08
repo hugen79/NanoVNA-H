@@ -642,6 +642,15 @@ static void test_workspace_handoff(void) {
   CHECK(g_transfer_bytes == sizeof(uint32_t) + strlen(g_sd_text));
   CHECK(operation_requested == OP_NONE && g_draw_calls == 1);
 
+  // A normal physical UI pass lets read-only queued commands keep their normal reply.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  g_while_parked = thread1_loop_step;
+  char data[] = "data 0";
+  VNAShell_executeLine(data);
+  CHECK(g_wake_result == MSG_OK && g_enqueue_calls == 1);
+  CHECK(strstr(g_shell_out, "err: busy") == NULL);
+
   // A pending config is released for retry if the UI enters file I/O.
   reset_wi12_state();
   sweep_mode = SWEEP_UI_MODE;

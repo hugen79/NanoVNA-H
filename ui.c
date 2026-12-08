@@ -2155,10 +2155,21 @@ static FRESULT ui_create_file(char *fs_filename) {
   return res;
 }
 
+static bool save_retry_notice;
+
 static void ui_save_file(char *name, uint8_t format) {
   char fs_filename[FF_LFN_BUF];
   file_save_cb_t save = file_opt[format].save;
   if (save == NULL) return;
+  bool needs_frame = format == FMT_S1P_FILE || format == FMT_S2P_FILE || format == FMT_CAL_FILE;
+  if (needs_frame && !try_begin_measurement_io()) {
+    // A yielding USB command has the previous frame. Show the refusal once
+    // the drawing workspace is available and leave the destination intact.
+    save_retry_notice = true;
+    if (keyboard_temp == 1) toggle_sweep();
+    ui_mode_normal();
+    return;
+  }
   shell_ui_claim(SWEEP_UI_BUSY);
   // For screenshot need back to normal mode and redraw screen before capture!!
   // Redraw use spi_buffer so need do it before any file ops
@@ -2200,6 +2211,7 @@ static void ui_save_file(char *name, uint8_t format) {
     request_to_redraw(REDRAW_PLOT);
   }
   shell_ui_release_sd();
+  if (needs_frame) end_measurement_io();
   if (keyboard_temp == 1) toggle_sweep();
   ui_message_box("SD CARD SAVE", message, 2000);
   request_to_redraw(REDRAW_AREA|REDRAW_FREQUENCY);
@@ -4040,6 +4052,13 @@ static void ui_process_touch(void) {
 }
 
 void ui_process(void) {
+#ifdef __USE_SD_CARD__
+  if (save_retry_notice && try_begin_measurement_io()) {
+    save_retry_notice = false;
+    ui_message_box("SD CARD SAVE", "Busy. Retry", 2000);
+    end_measurement_io();
+  }
+#endif
 #ifdef __SD_FILE_BROWSER__
   browser_show_import_retry();
 #endif
