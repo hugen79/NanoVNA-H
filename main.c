@@ -341,7 +341,10 @@ static inline void thread1_loop_step(void)
     if (rf_i2c_failed) {
       if (try_begin_measurement_io()) {
         if (recovery_grid == RECOVERY_IDLE) {
-          recovery_grid = (capture_flags & CAPTURE_FROZEN) ? RECOVERY_VERIFY_DMA : RECOVERY_DISPLAY_GRID;
+          // No sweep or import has discarded this capture. A paused
+          // generator must keep its output while DMA health is verified.
+          recovery_grid = !(sweep_mode & SWEEP_ENABLE) || (capture_flags & CAPTURE_FROZEN)
+                            ? RECOVERY_VERIFY_DMA : RECOVERY_DISPLAY_GRID;
           request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
         }
         // The synthesizer supplies the codec clock. A stopped bus can therefore
@@ -353,6 +356,8 @@ static inline void thread1_loop_step(void)
         tlv320aic3204_init();
         if (!rf_i2c_failed) chThdSleepMilliseconds(200); // same codec startup as boot
         i2c_set_timings(STM32_I2C_TIMINGR);
+        if (recovery_grid == RECOVERY_VERIFY_DMA && !(sweep_mode & SWEEP_ENABLE))
+          si5351_set_power(current_props._power);
         end_measurement_io();
       }
       chThdSleepMilliseconds(10);
@@ -829,6 +834,8 @@ VNA_SHELL_FUNCTION(cmd_offset)
 }
 #endif
 
+static bool shell_trace_unavailable(void);
+
 static bool shell_i2c_error(void) {
   if (rf_i2c_failed) shell_printf("err: i2c" VNA_SHELL_NEWLINE_STR);
   return rf_i2c_failed;
@@ -840,6 +847,7 @@ VNA_SHELL_FUNCTION(cmd_freq)
     shell_printf("usage: freq {frequency(Hz)}" VNA_SHELL_NEWLINE_STR);
     return;
   }
+  if (shell_trace_unavailable()) return;
   uint32_t freq = my_atoui(argv[0]);
   pause_sweep();
   set_frequency(freq);
@@ -850,7 +858,6 @@ VNA_SHELL_FUNCTION(cmd_freq)
 void set_power(uint8_t value){
   request_to_redraw(REDRAW_CAL_STATUS);
   if (value > SI5351_CLK_DRIVE_STRENGTH_8MA) value = SI5351_CLK_DRIVE_STRENGTH_AUTO;
-  if (current_props._power == value) return;
   current_props._power = value;
   // Update power if pause, need for generation in CW mode
   if (!(sweep_mode&SWEEP_ENABLE)) si5351_set_power(value);

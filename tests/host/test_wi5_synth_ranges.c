@@ -115,6 +115,9 @@ static uint32_t g_si_reg_writes[256];
 static int      g_si_i2c_txns = 0;
 static int      fail_addr = -1;
 static unsigned failed_writes, codec_writes;
+static uint8_t codec_page;
+static systime_t codec_reset_time;
+static bool codec_reset_pending;
 static uint32_t first_timing, last_timing;
 static unsigned timing_changes;
 
@@ -128,7 +131,18 @@ bool i2c_transfer(uint8_t addr, const uint8_t *wdata, size_t wsize) {
     ++failed_writes;
     return false;
   }
-  if (addr == AIC3204_ADDR) ++codec_writes;
+  if (addr == AIC3204_ADDR) {
+    ++codec_writes;
+    if (codec_reset_pending) {
+      CHECK((systime_t)(host_systime - codec_reset_time) >= MS2ST(1));
+      codec_reset_pending = false;
+    }
+    if (wdata[0] == 0) codec_page = wdata[1];
+    if (codec_page == 0 && wdata[0] == 1 && wdata[1] == 1) {
+      codec_reset_pending = true;
+      codec_reset_time = host_systime;
+    }
+  }
   if (addr == SI5351_I2C_ADDR && wsize >= 2) {
     uint8_t reg = wdata[0];
     g_si_i2c_txns++;
@@ -628,6 +642,7 @@ static void test_rf_programming_failure(void) {
   fail_addr = -1;
   thread1_loop_step(); // no DMA interrupt is required to retry I2C
   CHECK(!rf_i2c_failed && codec_writes > 10 && current_freq == XTALFREQ);
+  CHECK(codec_page == 1 && !codec_reset_pending);
   CHECK(timing_changes == 2 && first_timing == STM32_I2C_INIT_T && last_timing == STM32_I2C_TIMINGR);
   CHECK(si5351_set_frequency(XTALFREQ, 0) >= 0);
   fail_addr = AIC3204_ADDR;
@@ -649,8 +664,48 @@ static void test_rf_programming_failure(void) {
   recovery_grid = RECOVERY_IDLE;
 }
 
+static void test_paused_generator_i2c_recovery(void) {
+  reset_host_state();
+  update_frequencies();
+  for (unsigned m = 0; m < MARKERS_MAX; ++m) markers[m].enabled = false;
+  rf_i2c_failed = false;
+  recovery_grid = RECOVERY_IDLE;
+  fail_addr = -1;
+  si5351_init();
+  current_props._power = 1;
+  char *freq_args[] = {"40000000"};
+  cmd_freq(1, freq_args);
+  CHECK(!(sweep_mode & SWEEP_ENABLE) && si5351_get_frequency() == 40000000);
+
+  fail_addr = SI5351_I2C_ADDR;
+  set_power(3); // requested power is recorded although the hardware rejected it
+  CHECK(rf_i2c_failed && current_props._power == 3 && !si5351_get_frequency());
+  fail_addr = -1;
+  thread1_loop_step();
+  CHECK(!rf_i2c_failed && recovery_grid == RECOVERY_VERIFY_DMA);
+  CHECK(si5351_get_frequency() == 40000000 && current_power == 3);
+  CHECK((g_si_regs[SI5351_REG_17_CLK1_CONTROL] & 3) == 3);
+  i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+  thread1_loop_step();
+  CHECK(recovery_grid == RECOVERY_IDLE && si5351_get_frequency() == 40000000);
+  reset_si5351_capture();
+  set_power(3); // hardware is now confirmed, the identical request may be cached
+  CHECK(!rf_i2c_failed && g_si_i2c_txns == 0);
+  // A failed request for a new frequency must replay that value, not XTALFREQ
+  // or the previous successful output.
+  freq_args[0] = "50000000";
+  fail_addr = SI5351_I2C_ADDR;
+  cmd_freq(1, freq_args);
+  CHECK(rf_i2c_failed && !si5351_get_frequency());
+  fail_addr = -1;
+  thread1_loop_step();
+  CHECK(!rf_i2c_failed && si5351_get_frequency() == 50000000 && current_power == 3);
+  recovery_grid = RECOVERY_IDLE;
+}
+
 int main(void) {
   test_rf_programming_failure();
+  test_paused_generator_i2c_recovery();
   test_syn17_band_mode_cache_reset();
   test_syn18_fixed_mult_rewrites();
   test_syn19_band_bounds();

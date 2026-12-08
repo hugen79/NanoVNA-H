@@ -37,7 +37,10 @@ void i2c_start(void) {
 static bool i2c_wait(uint32_t mask, uint32_t expected, systime_t start) {
   do {
     uint32_t status = VNA_I2C->ISR;
-    if (status & (I2C_ISR_NACKF | I2C_ISR_BERR | I2C_ISR_ARLO | I2C_ISR_OVR)) break;
+    // ES0223 §2.11.8 / ES0204 §2.5.7: BERR can be spurious in master
+    // mode. It does not terminate the transaction or extend its deadline.
+    if (status & I2C_ISR_BERR) VNA_I2C->ICR = I2C_ICR_BERRCF;
+    if (status & (I2C_ISR_NACKF | I2C_ISR_ARLO | I2C_ISR_OVR)) break;
     if ((status & mask) == expected) return true;
   } while ((systime_t)(chVTGetSystemTimeX() - start) < MS2ST(20));
   // Disabling PE releases the master and resets its state. The next START

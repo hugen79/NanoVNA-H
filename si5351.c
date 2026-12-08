@@ -34,6 +34,9 @@
 static uint8_t  current_band   = 0;
 static uint8_t  current_power  = 0;
 static uint32_t current_freq   = 0;
+// Initialization temporarily programs the codec reference clock. Remember
+// the requested generator frequency independently of the applied register cache.
+static uint32_t requested_freq = XTALFREQ;
 // Use cache for this reg, not update if not change
 static uint8_t  clk_cache[3] = {0, 0, 0};
 
@@ -87,8 +90,7 @@ void si5351_set_frequency_offset(int32_t offset)
 #endif
 
 void si5351_set_power(uint8_t drive_strength){
-  if (drive_strength == current_power) return;
-  si5351_set_frequency(current_freq, drive_strength);
+  si5351_set_frequency(requested_freq, drive_strength);
 }
 
 void si5351_bulk_write(const uint8_t *buf, int len)
@@ -675,5 +677,6 @@ program_frequency(uint32_t freq, uint8_t drive_strength, bool set_gain)
 }
 
 int si5351_set_frequency(uint32_t freq, uint8_t drive_strength) {
+  if (freq) requested_freq = freq;
   return program_frequency(freq, drive_strength, true);
 }

@@ -39,11 +39,12 @@ typedef struct { uint32_t CR1, CR2, TIMINGR, ISR, ICR, TXDR, RXDR; } registers_t
 static registers_t regs;
 static uint32_t held, fail_on, fault, starts[2];
 static uint8_t sent[8];
-static unsigned nstarts, nsent, left;
+static unsigned nstarts, nsent, left, berr_clears;
 static bool receiving, active;
 
 static registers_t *model(void) {
   if (regs.ICR) {
+    if (regs.ICR == I2C_ICR_BERRCF) ++berr_clears;
     regs.ISR &= ~regs.ICR;
     regs.ICR = 0;
   }
@@ -81,7 +82,7 @@ static void reset(void) {
   regs.TXDR = UINT32_MAX;
   regs.RXDR = 0x78;
   ticks = UINT32_MAX - 7;
-  polls = nstarts = nsent = left = 0;
+  polls = nstarts = nsent = left = berr_clears = 0;
   active = false;
   held = fail_on = fault = 0;
   i2c_start();
@@ -111,7 +112,21 @@ int main(void) {
     assert(polls == 21 && !(regs.CR1 & I2C_CR1_PE));
   }
 
-  const uint32_t errors[] = {I2C_ISR_NACKF, I2C_ISR_BERR, I2C_ISR_ARLO, I2C_ISR_OVR};
+  const uint32_t berr_phases[] = {I2C_ISR_TXIS, I2C_ISR_STOPF};
+  for (size_t i = 0; i < sizeof(berr_phases) / sizeof(berr_phases[0]); ++i) {
+    reset();
+    fail_on = berr_phases[i];
+    fault = I2C_ISR_BERR;
+    assert(i2c_transfer(0x60, w, 2));
+    assert(nsent == 2 && polls == 1);
+    assert(berr_clears || regs.ICR == I2C_ICR_BERRCF);
+  }
+  reset();
+  held = fail_on = I2C_ISR_TXIS;
+  fault = I2C_ISR_BERR;
+  assert(!i2c_transfer(0x60, w, 2) && polls == 21 && berr_clears);
+
+  const uint32_t errors[] = {I2C_ISR_NACKF, I2C_ISR_ARLO, I2C_ISR_OVR, I2C_ISR_BERR | I2C_ISR_NACKF};
   for (size_t i = 0; i < sizeof(errors) / sizeof(errors[0]); ++i) {
     reset();
     fail_on = I2C_ISR_STOPF;
