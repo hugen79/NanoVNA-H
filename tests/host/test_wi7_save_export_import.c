@@ -932,6 +932,17 @@ static void test_touchstone_units(void) {
     CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
     CHECK(frequency0 == 1000000 && frequency1 == 21000000);
   }
+  // A near-linear file can accumulate a large midpoint error under a step-only test.
+  size_t len = 0;
+  for (unsigned i = 0; i <= 20; i++) {
+    unsigned hz = 100000000u + 10000000u * i + 49000u * (i <= 10 ? i : 20 - i);
+    len += (size_t)snprintf(file + len, sizeof(file) - len, "%u .5 0\n", hz);
+  }
+  FILINFO bowed = {.fsize = len};
+  sd_load_bytes(file, len);
+  measured[0][0][0] = 17.0f;
+  CHECK(load_snp(fs_file, &bowed, FMT_S1P_FILE) != NULL);
+  CHECK(frequency0 == 1000000 && measured[0][0][0] == 17.0f);
   uint32_t hz;
   CHECK(!snp_scaled_integer("0.1000000001", 9, &hz)); // fractional Hz
   CHECK(!snp_scaled_integer("2.000000001", 9, &hz)); // out of range

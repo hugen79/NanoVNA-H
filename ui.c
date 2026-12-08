@@ -1565,10 +1565,18 @@ static bool is_valid_float_start(const char *s) {
 typedef struct {
   uint16_t count;
   int8_t unit_digits; // -1 until an option line is read; headerless files use Hz
-  freq_t start, stop, prev;
-  uint32_t min_step, max_step;
+  freq_t start, stop;
   FSIZE_t bytes;
 } snp_state_t;
+
+enum { SNP_CHUNK_SIZE = 256, SNP_LINE_SIZE = 128 };
+_Static_assert(sizeof(spi_buffer) >= SNP_CHUNK_SIZE + SNP_LINE_SIZE +
+               SWEEP_POINTS_MAX * sizeof(freq_t) + sizeof(FATFS) + sizeof(FIL),
+               "Touchstone grid overlaps FatFs workspace");
+
+static uint8_t *snp_grid_row(unsigned row) {
+  return (uint8_t *)spi_buffer + SNP_CHUNK_SIZE + SNP_LINE_SIZE + row * sizeof(freq_t);
+}
 
 static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
   char *args[5];
@@ -1608,18 +1616,13 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
   }
   if (st->count >= SWEEP_POINTS_MAX)
     return "Format err";
-  if (st->count == 0) {
-    st->start = freq;
-  } else {
-    if (freq <= st->prev)
-      return "Format err";
-    uint32_t delta = (uint32_t)(freq - st->prev);
-    if (st->count == 1 || delta < st->min_step) st->min_step = delta;
-    if (st->count == 1 || delta > st->max_step) st->max_step = delta;
-  }
-  st->prev = freq;
+  if (st->count && freq <= st->stop) return "Format err";
+  if (st->count == 0) st->start = freq;
   st->stop = freq;
   if (write_measured) {
+    freq_t validated;
+    memcpy(&validated, snp_grid_row(st->count), sizeof(validated));
+    if (freq != validated) return "Format err";
     if (st->count == 0)
       invalidate_sweep_capture();
     measured[0][st->count][0] = my_atof(args[1]);
@@ -1631,6 +1634,8 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
       measured[1][st->count][0] = 0.0f;
       measured[1][st->count][1] = 0.0f;
     }
+  } else {
+    memcpy(snp_grid_row(st->count), &freq, sizeof(freq));
   }
   st->count++;
   return NULL;
@@ -1639,9 +1644,9 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
 static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, snp_state_t *st) {
   UINT size;
   FRESULT res;
-  const int buffer_size = 256;
-  const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater than buffer_size + line_size
+  const int buffer_size = SNP_CHUNK_SIZE;
+  const int line_size = SNP_LINE_SIZE;
+  char *buf_8 = (char *)spi_buffer;
   char *line  = buf_8 + buffer_size;
   uint16_t j = 0, i;
   const char *err;
@@ -1675,11 +1680,17 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
   }
   if (st->count < SWEEP_POINTS_MIN)
     return "Format err";
-  uint32_t avg_step = (st->stop - st->start) / (st->count - 1);
-  uint32_t tol = avg_step / 100U;
-  if (tol < 2U) tol = 2U;
-  if (st->max_step - st->min_step > tol)
-    return "Format err";
+  if (!write_measured) {
+    unsigned steps = st->count - 1;
+    freq_t span = st->stop - st->start, delta = span / steps, rem = span % steps;
+    for (unsigned i = 1; i < steps; i++) {
+      freq_t stored;
+      memcpy(&stored, snp_grid_row(i), sizeof(stored));
+      freq_t nominal = st->start + delta * i + (steps / 2 + rem * i) / steps;
+      // Preserve the legacy one-Hz rounding tolerance, bounded per row.
+      if (stored + 1 < nominal || nominal + 1 < stored) return "Format err";
+    }
+  }
   return NULL;
 }
 
