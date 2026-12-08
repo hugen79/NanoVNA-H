@@ -1500,7 +1500,7 @@ static __attribute__((noinline)) FRESULT sd_write_full(FIL *f, const void *buf, 
   return res;
 }
 
-static __attribute__((noinline)) FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
+FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
   UINT br = 0;
   FRESULT res = f_read(f, buf, len, &br);
   if (res == FR_OK && br != len)

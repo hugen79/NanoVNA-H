@@ -1363,6 +1363,8 @@ void     lcd_set_flip(bool flip);
 #define fs_file      (   FIL*)(((uint8_t*)(&spi_buffer[SPI_BUFFER_SIZE])) - sizeof(FATFS) - sizeof(FIL))
 #endif
 
+FRESULT sd_read_full(FIL *f, void *buf, UINT len);
+
 // On error FatFs can retain the file object in the shared drawing buffer.
 // Unregister it before drawing resumes. The next operation mounts afresh.
 static inline FRESULT sd_close_file(void) {

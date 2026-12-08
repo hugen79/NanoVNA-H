@@ -128,6 +128,8 @@ const uint8_t numfont16x22[20 * 11] = {0};
 
 static char g_shell_out[16384];
 static size_t g_shell_out_len = 0;
+static size_t g_write_limit = SIZE_MAX;
+static unsigned g_write_calls;
 static bool g_select_import_during_tx;
 static bool g_change_grid_during_write;
 static msg_t host_stream_put(void *ip, uint8_t b) {
@@ -146,6 +148,9 @@ static msg_t host_stream_put(void *ip, uint8_t b) {
   return MSG_OK;
 }
 static size_t host_stream_write(void *ip, const uint8_t *bp, size_t n) {
+  g_write_calls++;
+  if (g_shell_out_len >= g_write_limit) return 0;
+  if (n > g_write_limit - g_shell_out_len) n = g_write_limit - g_shell_out_len;
   for (size_t i = 0; i < n; i++)
     host_stream_put(ip, bp[i]);
   return n;
@@ -179,6 +184,7 @@ static FRESULT g_sd_close_res = FR_OK;
 static int     g_sd_short_write_on_call = -1;
 static int     g_sd_write_calls = 0;
 static int     g_sd_short_read_on_call = -1;
+static int     g_sd_error_read_on_call = -1;
 static int     g_sd_read_calls = 0;
 static int     g_media_limit = -1;
 static int     g_mounts, g_unmounts;
@@ -199,6 +205,7 @@ static void reset_sd_mock(void) {
   g_sd_short_write_on_call = -1;
   g_sd_write_calls = 0;
   g_sd_short_read_on_call = -1;
+  g_sd_error_read_on_call = -1;
   g_sd_read_calls = 0;
   g_media_limit = -1;
   g_mounts = g_unmounts = 0;
@@ -287,7 +294,7 @@ FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) {
   return FR_OK;
 }
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
-  (void)fp; (void)path;
+  (void)path;
   if (g_sd_open_res != FR_OK) return g_sd_open_res;
   if (g_browser_fixture) g_import_file_open = true;
   if (mode & FA_CREATE_ALWAYS) {
@@ -296,11 +303,13 @@ FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
   } else {
     g_sd_pos = 0;
   }
+  fp->obj.objsize = g_sd_size;
   return FR_OK;
 }
 FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
   (void)fp;
   if (g_sd_read_res != FR_OK) { if (br) *br = 0; return g_sd_read_res; }
+  if (g_sd_error_read_on_call == g_sd_read_calls) { *br = 0; return FR_DISK_ERR; }
   size_t rem = g_sd_pos < g_sd_size ? g_sd_size - g_sd_pos : 0;
   size_t n = btr < rem ? btr : rem;
   if (g_rewound && g_media_limit >= 0) {
@@ -468,6 +477,8 @@ void host_wfi_hook(void) {
 }
 
 static void reset_shell(void) {
+  g_write_limit = SIZE_MAX;
+  g_write_calls = 0;
   shell_stream = (BaseSequentialStream *)&g_host_stream;
   g_shell_out_len = 0;
   g_shell_out[0] = '\0';
@@ -1546,7 +1557,99 @@ static void test_syn43_no_format_string_injection(void) {
   CHECK(strstr(g_lcd_log, "66%%") == NULL);
 }
 
+static void check_sd_read_frame(unsigned bytes, int fail_at, bool short_read, bool close_error) {
+  char *args[] = {"data.bin", "checked"};
+  for (int checked = 0; checked <= 1; checked++) {
+    reset_host_state();
+    g_sd_size = bytes;
+    g_browser_fixture = args[0]; // Track the lifetime of the file handle.
+    for (unsigned i = 0; i < bytes; i++) g_sd_buf[i] = (uint8_t)i;
+    if (bytes >= 17) memcpy(g_sd_buf, "ch> err: read\r\n\xff\xff", 17);
+    if (short_read) g_sd_short_read_on_call = fail_at;
+    else g_sd_error_read_on_call = fail_at;
+    if (close_error) g_sd_close_res = FR_DISK_ERR;
+
+    cmd_sd_read(checked ? 2 : 1, args);
+    shell_printf(VNA_SHELL_PROMPT_STR);
+    CHECK(!g_import_file_open);
+    CHECK(g_unmounts == (int)close_error);
+
+    const uint8_t *wire = (const uint8_t *)g_shell_out;
+    const unsigned good = fail_at < 0 ? bytes : (unsigned)fail_at * 512;
+    const bool failed = fail_at >= 0 || close_error;
+    unsigned pos = 0;
+    if (checked) {
+      for (unsigned read = 0; read < good;) {
+        CHECK(pos + 2 <= g_shell_out_len);
+        unsigned len = wire[pos] | ((unsigned)wire[pos + 1] << 8);
+        pos += 2;
+        CHECK(len && len <= 512 && len <= good - read && pos + len <= g_shell_out_len);
+        CHECK(!memcmp(wire + pos, g_sd_buf + read, len));
+        pos += len;
+        read += len;
+      }
+      CHECK(pos + 2 <= g_shell_out_len);
+      CHECK(wire[pos] == (failed ? 255 : 0) && wire[pos + 1] == wire[pos]);
+      pos += 2;
+    } else {
+      CHECK(g_shell_out_len >= 4 + bytes);
+      const uint8_t header[4] = {bytes & 255, bytes >> 8, 0, 0};
+      CHECK(!memcmp(wire, header, sizeof(header)));
+      CHECK(!memcmp(wire + 4, g_sd_buf, good));
+      for (unsigned i = good; i < bytes; i++) CHECK(wire[4 + i] == 0);
+      pos = 4 + bytes;
+      if (failed) {
+        static const char failure[] = "err: read\r\n";
+        CHECK(!memcmp(wire + pos, failure, sizeof(failure) - 1));
+        pos += sizeof(failure) - 1;
+      }
+    }
+    CHECK(pos + 4 == g_shell_out_len && !memcmp(wire + pos, "ch> ", 4));
+  }
+}
+
+static void test_sd_read_frames(void) {
+  check_sd_read_frame(0, -1, false, false);
+  check_sd_read_frame(1024, -1, false, false);
+  check_sd_read_frame(536, -1, false, false);
+  check_sd_read_frame(536, 0, false, false);
+  check_sd_read_frame(536, 1, false, false);
+  check_sd_read_frame(536, 1, true, false);
+  check_sd_read_frame(536, -1, false, true);
+  check_sd_read_frame(0, -1, false, true);
+
+  char *args[] = {"data.bin", "checked"};
+  for (int checked = 0; checked <= 1; checked++) {
+    reset_host_state();
+    g_sd_size = 65536;
+    g_browser_fixture = args[0];
+    g_write_limit = 24; // Transport disconnects in the first block.
+    cmd_sd_read(checked ? 2 : 1, args);
+    CHECK(!g_import_file_open && g_shell_out_len == g_write_limit);
+    CHECK(g_sd_read_calls == 1 && g_write_calls == 2);
+  }
+  reset_host_state();
+  g_sd_size = 65536;
+  g_browser_fixture = args[0];
+  g_sd_error_read_on_call = 0;
+  g_write_limit = 24; // Disconnect during legacy padding after a failed read.
+  cmd_sd_read(1, args);
+  CHECK(!g_import_file_open && g_write_calls == 2 && g_shell_out_len == 24);
+#if FF_FS_EXFAT
+  reset_host_state();
+  g_sd_size = UINT64_C(1) << 32;
+  g_browser_fixture = args[0];
+  cmd_sd_read(1, args);
+  CHECK(!strcmp(g_shell_out, "err: size\r\n") && !g_import_file_open);
+  reset_shell();
+  g_sd_error_read_on_call = 0;
+  cmd_sd_read(2, args);
+  CHECK(g_shell_out_len == 2 && !memcmp(g_shell_out, "\xff\xff", 2) && !g_import_file_open);
+#endif
+}
+
 int main(void) {
+  test_sd_read_frames();
   test_syn22_data_and_snp_domain_time();
   test_scan_capture_channels();
   test_host_grid_td_export();

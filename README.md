@@ -220,3 +220,9 @@ Hardware design material is disclosed to prevent bad quality clone. Please let m
 
 *   [@hugen79](https://github.com/hugen79)
 *   [@cho45](https://github.com/cho45)
+
+## Downloading an SD file over the shell
+
+After the command echo, `sd_read FILE` returns a four-byte little-endian file size followed by that many bytes. Accept the payload only if the next four bytes are the shell prompt (`ch> `, including the trailing space). On a read error the firmware pads from the failed block to the advertised length with zeros. A read or close failure places `err: read\r\n` before the prompt. Discard the entire payload on error or disconnect.
+
+Use `sd_read FILE checked` to stop a large transfer as soon as a media error occurs. The H4 also requires checked mode for exFAT files larger than 4,294,967,295 bytes. The legacy command returns `err: size` for these files. After the echo, read a two-byte little-endian length. For lengths 1 through 512, consume exactly that many data bytes and read the next length. A zero length terminates a successful transfer, including an empty file. A length of `0xffff` terminates a failed transfer and all earlier blocks must be discarded. Both terminal records are followed by the normal prompt. Match lengths at record boundaries so arbitrary file bytes, including prompt text, remain valid data. Both forms retain the shell's ASCII errors before the file opens, such as `err: busy`, `err: no card`, and `err: no file`.

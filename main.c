@@ -653,9 +653,9 @@ int shell_printf(const char *fmt, ...)
   return formatted_bytes;
 }
 
-static void shell_write(const void *buf, uint32_t size) {
-  if (shell_stream == NULL) return;
-  streamWrite(shell_stream, buf, size);
+static size_t shell_write(const void *buf, uint32_t size) {
+  if (shell_stream == NULL) return 0;
+  return streamWrite(shell_stream, buf, size);
 }
 static int  shell_read(void *buf, uint32_t size) {
   if (shell_stream == NULL) return 0;
@@ -3218,33 +3218,54 @@ VNA_SHELL_FUNCTION(cmd_sd_list)
   }
 }
 
-VNA_SHELL_FUNCTION(cmd_sd_read)
+__attribute__((optimize("Os"))) VNA_SHELL_FUNCTION(cmd_sd_read)
 {
-  char *buf = (char *)spi_buffer;
-  if (argc != 1)
-  {
-     shell_printf("usage: sd_read {filename}" VNA_SHELL_NEWLINE_STR);
-     return;
+  bool checked = argc == 2 && strcmpi(argv[1], "checked");
+  if (argc != 1 && !checked) {
+    shell_printf("usage: sd_read {filename} [checked]" VNA_SHELL_NEWLINE_STR);
+    return;
   }
-  const char *filename = argv[0];
   if (cmd_sd_card_mount() != FR_OK)
     return;
-
-  if (f_open(fs_file, filename, FA_OPEN_EXISTING | FA_READ) != FR_OK){
+  if (f_open(fs_file, argv[0], FA_READ) != FR_OK) {
     shell_printf("err: no file" VNA_SHELL_NEWLINE_STR);
     return;
   }
-  // shell_printf("sd_read: %s" VNA_SHELL_NEWLINE_STR, filename);
-  // number of bytes to follow (file size)
-  uint32_t filesize = f_size(fs_file);
-  shell_write(&filesize, 4);
-  UINT size = 0;
-  // file data (send all data from file)
-  while (f_read(fs_file, buf, 512, &size) == FR_OK && size > 0)
-    shell_write(buf, size);
 
-  sd_close_file();
-  return;
+  enum { BLOCK_SIZE = 512 };
+  FSIZE_t left = f_size(fs_file);
+#if FF_FS_EXFAT
+  if (!checked && left > UINT32_MAX) {
+    sd_close_file();
+    shell_printf("err: size" VNA_SHELL_NEWLINE_STR);
+    return;
+  }
+#endif
+  uint32_t size = (uint32_t)left;
+  uint16_t block;
+  bool write_ok = checked || shell_write(&size, sizeof(size)) == sizeof(size);
+  bool failed = false;
+  while (write_ok && left) {
+    block = left < BLOCK_SIZE ? (uint16_t)left : BLOCK_SIZE;
+    if (!failed && sd_read_full(fs_file, spi_buffer, block) != FR_OK) {
+      failed = true;
+      if (checked) break;
+      // Legacy readers locate the result only after the advertised payload.
+      memset(spi_buffer, 0, BLOCK_SIZE);
+    }
+    write_ok = (!checked || shell_write(&block, sizeof(block)) == sizeof(block)) &&
+               shell_write(spi_buffer, block) == block;
+    left -= block;
+  }
+  if (sd_close_file() != FR_OK)
+    failed = true;
+  if (!write_ok) return;
+  if (checked) {
+    block = failed ? UINT16_MAX : 0;
+    shell_write(&block, sizeof(block));
+  } else if (failed) {
+    shell_printf("err: read" VNA_SHELL_NEWLINE_STR);
+  }
 }
 
 VNA_SHELL_FUNCTION(cmd_sd_delete)
