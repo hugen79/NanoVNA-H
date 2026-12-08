@@ -122,10 +122,7 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out, c
   *error_out = load(fs_file, fno, keypad_mode);
   bool partial = *error_out == partial_import;
   bool cal_loaded = cal_file && (*error_out == NULL || *error_out == cal_crc_warning);
-  if (f_close(fs_file) != FR_OK) {
-    // FatFs can retain the object when close fails. Detach the volume before
-    // using its shared LCD storage. The next browser operation mounts afresh.
-    f_mount(NULL, "", 0);
+  if (sd_close_file() != FR_OK) {
     *detail_out = "SD close failed";
     if (!*error_out) *error_out = "File loaded";
   }

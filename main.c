@@ -3105,7 +3105,7 @@ VNA_SHELL_FUNCTION(cmd_sd_read)
   while (f_read(fs_file, buf, 512, &size) == FR_OK && size > 0)
     shell_write(buf, size);
 
-  f_close(fs_file);
+  sd_close_file();
   return;
 }
 
@@ -3561,9 +3561,9 @@ bool sd_card_load_config(void){
     line[j] = 0;
     VNAShell_executeCMDLine(line);
   }
-  f_close(fs_file);
+  FRESULT close_result = sd_close_file();
   shell_ui_release_sd();
-  return TRUE;
+  return res == FR_OK && close_result == FR_OK;
 }
 #endif
 

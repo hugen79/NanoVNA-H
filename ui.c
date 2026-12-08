@@ -2210,7 +2210,7 @@ static void ui_save_file(char *name, uint8_t format) {
     FRESULT res = ui_create_file(fs_filename);
     if (res == FR_OK) {
       res = save(fs_file, format);
-      FRESULT close_res = f_close(fs_file);
+      FRESULT close_res = sd_close_file();
       if (res == FR_OK)
         res = close_res;
     }
