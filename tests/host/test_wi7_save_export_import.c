@@ -1257,6 +1257,78 @@ static void test_stalled_import_acquisition(void) {
   }
 }
 
+static void test_import_while_dma_remains_stopped(void) {
+  for (int resume = 0; resume <= 1; resume++) {
+    reset_host_state();
+    for (int m = 0; m < MARKERS_MAX; m++) markers[m].enabled = false;
+    g_inject_sample = true;
+    g_stall_after_samples = 0;
+    properties_t cal = current_props;
+    cal.magic = PROPERTIES_MAGIC;
+    cal.checksum = properties_checksum(&cal);
+    sd_load_bytes(&cal, sizeof(cal));
+    open_import(FMT_CAL_FILE, "TEST.CAL");
+    CHECK(sweep_capture_unavailable());
+    char file[4096];
+    size_t len = build_snp_text(file, sizeof(file), 21, "\n", true, true, false);
+    sd_load_bytes(file, len);
+    open_import(FMT_S2P_FILE, "TEST.S2P");
+    CHECK(!sweep_capture_unavailable() && sweep_capture_is_frozen() && g_sweep_sample_calls == 0);
+    unsigned wakes = g_stall_wakes;
+    float held[2][SWEEP_POINTS_MAX][2];
+    memcpy(held, measured, sizeof(held));
+    char data[] = "data 0";
+    run_queued_command(data);
+    float re, im;
+    CHECK(sscanf(g_shell_out, "%f %f", &re, &im) == 2);
+    CHECK(fabsf(re - .1f) < 1e-6f && fabsf(im + .2f) < 1e-6f);
+    reset_sd_mock();
+    ui_save_file("held", FMT_S2P_FILE);
+    CHECK(g_sd_write_calls > 0 && g_stall_wakes == wakes);
+    char gated[][48] = {"scan 1000000 21000000 21 7", "scan_bin 1000000 21000000 21 7",
+                         "dump", "cal load", "cal open", "cal short", "cal thru", "cal isoln"};
+    uint16_t prior_status = cal_status;
+    for (size_t i = 0; i < ARRAY_COUNT(gated); i++) {
+      run_queued_command(gated[i]);
+      CHECK(strcmp(g_shell_out, ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+    }
+    selection = 0;
+    reset_lcd_capture();
+    menu_calop_acb(CAL_OPEN, NULL);
+    CHECK(selection == 0 && strstr(g_lcd_log, ACQUISITION_UNAVAILABLE));
+    CHECK(cal_status == prior_status && g_stall_wakes == wakes);
+    char status[] = "cal";
+    run_queued_command(status);
+    CHECK(!strstr(g_shell_out, "unavailable") && g_shell_out_len > 0);
+
+    if (resume) {
+      char command[] = "resume";
+      VNAShell_executeLine(command);
+      if (shell_function) thread1_loop_step();
+      thread1_loop_step();
+      CHECK(sweep_mode & SWEEP_ENABLE);
+      CHECK(g_stall_wakes == wakes && sweep_capture_unavailable());
+    }
+    // A real half-transfer alone cannot clear the fault. The entire bounded
+    // accumulation must succeed, and a verification probe preserves the file.
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(g_stall_wakes > wakes && recovery_grid != RECOVERY_IDLE);
+    CHECK(memcmp(measured, held, sizeof(held)) == 0);
+    g_stall_after_samples = -1;
+    g_deliver_dma = true;
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_TCIF);
+    thread1_loop_step();
+    CHECK(recovery_grid == RECOVERY_IDLE && !measurement_io_active);
+    if (!resume) {
+      CHECK(sweep_capture_is_frozen() && memcmp(measured, held, sizeof(held)) == 0);
+      CHECK(!(sweep_mode & SWEEP_ENABLE));
+    } else {
+      CHECK(g_sweep_sample_calls == 2 * sweep_points && p_sweep == sweep_points);
+    }
+  }
+}
+
 static void test_cal_media_error_recovery(void) {
   reset_host_state();
   properties_t file = current_props;
@@ -1487,6 +1559,7 @@ int main(void) {
   test_frozen_grid_after_partial_snp();
   test_cal_media_error_recovery();
   test_stalled_import_acquisition();
+  test_import_while_dma_remains_stopped();
   test_touchstone_units();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();

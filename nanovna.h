@@ -337,7 +337,7 @@ static inline bool cal_can_apply(uint16_t status) {
 #define FFT_SIZE   512
 #endif
 
-void cal_collect(uint16_t type);
+bool cal_collect(uint16_t type);
 void cal_done(void);
 void cal_eterm_defaults(void);
 
@@ -386,6 +386,7 @@ bool sweep_capture_is_frozen(void);
 bool remeasure_import_grid(bool frozen);
 bool sweep_capture_unavailable(void);
 #define TRACE_UNAVAILABLE "Trace unavailable"
+#define ACQUISITION_UNAVAILABLE "Acquisition unavailable"
 
 #ifdef __USE_BACKUP__
 void update_backup_data(void);

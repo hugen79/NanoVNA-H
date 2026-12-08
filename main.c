@@ -165,11 +165,15 @@ static uint16_t p_sweep = 0;
 #define CAPTURE_PENDING_DISPLAY (1U << 2)
 #define CAPTURE_FROZEN          (1U << 3) // Preserve host scans and imported files on export.
 static uint8_t capture_flags;
-enum { RECOVERY_IDLE, RECOVERY_DISPLAY_GRID, RECOVERY_FROZEN_GRID };
+enum { RECOVERY_IDLE, RECOVERY_DISPLAY_GRID, RECOVERY_FROZEN_GRID, RECOVERY_VERIFY_DMA };
 static volatile uint8_t recovery_grid;
 static volatile bool recovery_dma_ready;
 
-bool sweep_capture_unavailable(void) { return recovery_grid != RECOVERY_IDLE; }
+static void verify_import_dma(void);
+
+bool sweep_capture_unavailable(void) {
+  return recovery_grid == RECOVERY_DISPLAY_GRID || recovery_grid == RECOVERY_FROZEN_GRID;
+}
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
@@ -326,10 +330,13 @@ static inline void thread1_loop_step(void)
   bool break_for_console = shell_function && (shell_queued_flags & CMD_BREAK_SWEEP);
   osalSysUnlock();
   if (!break_for_console) {
-    if (sweep_capture_unavailable()) {
+    if (recovery_grid != RECOVERY_IDLE) {
       // A real DMA callback permits one bounded retry, including paused grids.
       if (recovery_dma_ready && try_begin_measurement_io()) {
-        remeasure_import_grid(recovery_grid == RECOVERY_FROZEN_GRID);
+        if (recovery_grid == RECOVERY_VERIFY_DMA)
+          verify_import_dma();
+        else
+          remeasure_import_grid(recovery_grid == RECOVERY_FROZEN_GRID);
         end_measurement_io();
       } else {
         chThdSleepMilliseconds(1);
@@ -444,7 +451,9 @@ void
 mark_imported_sweep(void)
 {
   // The S1P reader defines S21 as zero; the S2P reader supplies both channels.
-  recovery_grid = RECOVERY_IDLE;
+  // A file supplies valid samples independently of codec health. Leave
+  // physical acquisitions gated until a complete DMA accumulation succeeds.
+  if (recovery_grid != RECOVERY_IDLE) recovery_grid = RECOVERY_VERIFY_DMA;
   capture_flags = CAPTURE_FROZEN | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   p_sweep = sweep_points;
 }
@@ -452,7 +461,7 @@ mark_imported_sweep(void)
 void
 invalidate_sweep_capture(void)
 {
-  if (sweep_capture_unavailable()) recovery_grid = RECOVERY_DISPLAY_GRID;
+  if (recovery_grid != RECOVERY_IDLE) recovery_grid = RECOVERY_DISPLAY_GRID;
   capture_flags = 0;
   p_sweep = 0;
 }
@@ -918,6 +927,14 @@ static bool shell_trace_unavailable(void) {
   return true;
 }
 
+static bool shell_acquisition_unavailable(void) {
+  if (recovery_grid == RECOVERY_VERIFY_DMA) {
+    shell_printf(ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
+    return true;
+  }
+  return shell_trace_unavailable();
+}
+
 VNA_SHELL_FUNCTION(cmd_data)
 {
   int i;
@@ -1255,7 +1272,7 @@ void i2s_lld_serve_rx_interrupt(uint32_t flags) {
   if (!(flags & (STM32_DMA_ISR_TCIF | STM32_DMA_ISR_HTIF))) return;
   uint16_t wait = wait_count;
   if (wait == 0) {
-    if (sweep_capture_unavailable()) recovery_dma_ready = true;
+    if (recovery_grid != RECOVERY_IDLE) recovery_dma_ready = true;
     return;
   }
   if ((int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
@@ -1306,6 +1323,15 @@ static bool wait_sweep_dsp(uint16_t mask) {
     chThdSleep(DSP_BUFFER_TICKS);
   }
   return true;
+}
+
+// Verify the clock without modifying an independently valid imported frame.
+static void verify_import_dma(void) {
+  DSP_START(0);
+  if (wait_sweep_dsp(SWEEP_BOUND_DSP))
+    recovery_grid = RECOVERY_IDLE;
+  else
+    recovery_dma_ready = false;
 }
 
 #define SWEEP_APPLY_EDELAY_S11      (1<< 2)
@@ -1469,7 +1495,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 #ifdef ENABLED_DUMP_COMMAND
 VNA_SHELL_FUNCTION(cmd_dump)
 {
-  if (shell_trace_unavailable()) return;
+  if (shell_acquisition_unavailable()) return;
   int i, j;
   audio_sample_t dump[96*2];
   dump_buffer = dump;
@@ -1677,7 +1703,7 @@ bool remeasure_import_grid(bool frozen) {
 
 VNA_SHELL_FUNCTION(cmd_scan)
 {
-  if (shell_trace_unavailable()) return;
+  if (shell_acquisition_unavailable()) return;
   freq_t start, stop;
   uint16_t points = sweep_points;
   if (argc < 2 || argc > 4) {
@@ -2169,7 +2195,7 @@ static void apply_CH1_error_term(float data[4], float c_data[CAL_TYPE_COUNT][2])
 }
 }
 
-void
+bool
 cal_collect(uint16_t type)
 {
   uint16_t dst, src;
@@ -2187,7 +2213,7 @@ cal_collect(uint16_t type)
     [CAL_THRU] = {CALSTAT_THRU,  ~(           CALSTAT_ET|CALSTAT_APPLY), CAL_THRU,  1}, // Reset Et state
     [CAL_ISOLN]= {CALSTAT_ISOLN, ~(                      CALSTAT_APPLY), CAL_ISOLN, 1},
   };
-  if (type >= ARRAY_COUNT(calibration_set) || sweep_capture_unavailable()) return;
+  if (type >= ARRAY_COUNT(calibration_set) || recovery_grid != RECOVERY_IDLE) return false;
 
   restore_sweep_grid();
 
@@ -2241,6 +2267,7 @@ cal_collect(uint16_t type)
   invalidate_sweep_capture(); // Calibration standards are not DUT measurements.
   config._bandwidth = bw;          // restore
   request_to_redraw(REDRAW_CAL_STATUS);
+  return true;
 }
 
 void
@@ -2370,21 +2397,14 @@ VNA_SHELL_FUNCTION(cmd_cal)
   request_to_redraw(REDRAW_CAL_STATUS);
   //                                     0    1     2    3     4    5  6   7     8
   static const char cmd_cal_list[] = "load|open|short|thru|isoln|done|on|off|reset";
-  switch (get_str_index(argv[0], cmd_cal_list)) {
-    case 0:
-      cal_collect(CAL_LOAD);
-      return;
-    case 1:
-      cal_collect(CAL_OPEN);
-      return;
-    case 2:
-      cal_collect(CAL_SHORT);
-      return;
-    case 3:
-      cal_collect(CAL_THRU);
-      return;
-    case 4:
-      cal_collect(CAL_ISOLN);
+  int option = get_str_index(argv[0], cmd_cal_list);
+  switch (option) {
+    case CAL_LOAD:
+    case CAL_OPEN:
+    case CAL_SHORT:
+    case CAL_THRU:
+    case CAL_ISOLN:
+      if (!cal_collect(option)) shell_printf(ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
       return;
     case 5:
       cal_done();
@@ -2844,7 +2864,7 @@ static struct {
 
 VNA_SHELL_FUNCTION(cmd_stat)
 {
-  if (shell_trace_unavailable()) return;
+  if (shell_acquisition_unavailable()) return;
   int16_t *p = &rx_buffer[0];
   int32_t acc0, acc1;
   int32_t ave0, ave1;

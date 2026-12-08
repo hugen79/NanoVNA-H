@@ -762,8 +762,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_calop_acb) {
   }
   // TODO: Hack! reset button state
   last_button = 0;
-  cal_collect(data);
-  selection = c_list[data].next;
+  if (cal_collect(data))
+    selection = c_list[data].next;
+  else
+    ui_message_box("Calibration", ACQUISITION_UNAVAILABLE, 1000);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_cal_enh_acb) {
