@@ -54,8 +54,15 @@ threads_queue_t shell_thread;
 
 // Shell command functions prototypes
 typedef void (*vna_shellcmd_t)(int argc, char *argv[]);
+// The 96 KiB F072 application region also holds the command interface.
+// Keep the RF sweep and DSP functions at their normal optimization level.
+#if defined(ARM_MATH_CM0)
+#define SHELL_HANDLER_OPT __attribute__((optimize("Os")))
+#else
+#define SHELL_HANDLER_OPT
+#endif
 #define VNA_SHELL_FUNCTION(command_name) \
-      static void command_name(int argc, char *argv[])
+      static SHELL_HANDLER_OPT void command_name(int argc, char *argv[])
 
 // Some commands can executed only in sweep thread, not in main cycle
 #define CMD_WAIT_MUTEX  1
@@ -3243,7 +3250,7 @@ VNA_SHELL_FUNCTION(cmd_sd_list)
   }
 }
 
-__attribute__((optimize("Os"))) VNA_SHELL_FUNCTION(cmd_sd_read)
+VNA_SHELL_FUNCTION(cmd_sd_read)
 {
   bool checked = argc == 2 && strcmpi(argv[1], "checked");
   if (argc != 1 && !checked) {
