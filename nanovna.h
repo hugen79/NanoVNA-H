@@ -422,6 +422,7 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 
 extern  uint8_t sweep_mode;
 void shell_ui_claim(uint8_t flag);
+void shell_ui_begin_input(void);
 void shell_ui_release_sd(void);
 void ui_redraw_after_flip(void);
 extern const char *const info_about[];

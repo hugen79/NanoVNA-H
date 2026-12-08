@@ -4042,14 +4042,17 @@ static const struct {
 
 static void ui_process_lever(void) {
   uint16_t status = btn_check();
-  if (status)
+  if (status) {
+    shell_ui_begin_input();
     ui_handler[ui_mode].button(status);
+  }
 }
 
 static void ui_process_touch(void) {
   int touch_x, touch_y;
   int status = touch_check();
   if (status == EVT_TOUCH_PRESSED || status == EVT_TOUCH_DOWN) {
+    shell_ui_begin_input();
     touch_position(&touch_x, &touch_y);
     ui_handler[ui_mode].touch(touch_x, touch_y);
   }

@@ -102,6 +102,8 @@ const uint8_t numfont16x22[20 * 11] = {0};
 static int g_sys_lock_depth = 0;
 static int g_enqueue_calls = 0;
 static bool g_touch_in_timed_dialog;
+static char *g_idle_command;
+static unsigned g_wfi_calls;
 static void (*g_while_parked)(void);
 static msg_t g_wake_result;
 static bool g_touch_during_transfer;
@@ -154,6 +156,7 @@ void sduDisconnectI(SerialUSBDriver *sdup) { (void)sdup; }
 void sduConfigureHookI(SerialUSBDriver *sdup) { (void)sdup; }
 void qResetI(void *q) { (void)q; }
 void host_wfi_hook(void) {
+  g_wfi_calls++;
   g_sweep_busy_at_sample = sweep_mode & SWEEP_UI_BUSY;
   wait_count = 0;
 }
@@ -220,8 +223,13 @@ size_t streamWrite(void *s, const void *b, size_t n) {
     CHECK(g_current_thread == &host_thread_ui);
     CHECK(!(sweep_mode & SWEEP_UI_MODE));
     CHECK(g_file_open);
-    if (!g_transfer_bytes) handle_touch_interrupt();
-    else CHECK(n == strlen(g_sd_text) && !memcmp(b, g_sd_text, n));
+    if (!g_transfer_bytes) {
+      uint32_t expected_size = strlen(g_sd_text);
+      CHECK(n == sizeof(expected_size) && !memcmp(b, &expected_size, n));
+      handle_touch_interrupt();
+    } else {
+      CHECK(n == strlen(g_sd_text) && !memcmp(b, g_sd_text, n));
+    }
     g_transfer_bytes += n;
   }
   g_stream_write_calls++;
@@ -299,7 +307,14 @@ void dsp_process(audio_sample_t *c, size_t l) { (void)c; (void)l; }
 
 DSTATUS disk_initialize(BYTE p) { (void)p; return 0; }
 FRESULT f_mount(FATFS *fs, const TCHAR *p, BYTE o) { (void)fs; (void)p; (void)o; g_sd_busy_at_mount = sweep_mode & SWEEP_UI_BUSY; return g_mount_res; }
-FRESULT f_open(FIL *fp, const TCHAR *p, BYTE m) { (void)fp; (void)p; (void)m; g_file_open = g_open_res == FR_OK; g_sd_pos = 0; g_sd_busy_at_open = sweep_mode & SWEEP_UI_BUSY; return g_open_res; }
+FRESULT f_open(FIL *fp, const TCHAR *p, BYTE m) {
+  (void)p;
+  g_file_open = g_open_res == FR_OK;
+  if (g_file_open) fp->obj.objsize = (m & FA_READ) ? strlen(g_sd_text) : 0;
+  g_sd_pos = 0;
+  g_sd_busy_at_open = sweep_mode & SWEEP_UI_BUSY;
+  return g_open_res;
+}
 FRESULT f_read(FIL *fp, void *b, UINT btr, UINT *br) {
   (void)fp;
   g_sd_busy_at_read = sweep_mode & SWEEP_UI_BUSY;
@@ -363,7 +378,16 @@ uint16_t adc_single_read(uint32_t ch) {
   }
   return g_hw_touch_stat ? 2000 : 0;
 }
-void adc_start_analog_watchdog(void) {}
+void adc_start_analog_watchdog(void) {
+  if (g_idle_command) {
+    CHECK(sweep_mode & SWEEP_UI_MODE);
+    char *command = g_idle_command;
+    g_idle_command = NULL;
+    g_current_thread = &host_thread_shell;
+    VNAShell_executeLine(command);
+    g_current_thread = &host_thread_ui;
+  }
+}
 void adc_stop_analog_watchdog(void) {}
 int16_t adc_vbat_read(void) { return 4000; }
 void i2c_set_timings(uint32_t t) { (void)t; }
@@ -409,6 +433,9 @@ static void reset_wi12_state(void) {
   g_sys_lock_depth = 0;
   g_enqueue_calls = 0;
   g_while_parked = NULL;
+  g_idle_command = NULL;
+  g_wfi_calls = 0;
+  ui_handling_input = false;
   g_touch_during_transfer = g_file_open = false;
   g_transfer_bytes = g_draw_calls = 0;
   g_preempt_shell_on_sleep = false;
@@ -639,6 +666,48 @@ static void begin_file_work(void) {
   shell_ui_release_sd();
 }
 
+// The mock can leave a shell callback queued and run the two real sweep-thread
+// iterations separately. Inject at the end of an otherwise idle UI poll.
+static void test_idle_workspace_admission(void) {
+  for (int browser = 0; browser <= 1; browser++) {
+    reset_wi12_state();
+    sweep_mode = 0;
+    g_current_thread = &host_thread_ui;
+    if (browser) ui_mode_browser(FMT_S1P_FILE);
+    g_sd_text = "unchanged file contents";
+    char read[] = "sd_read test";
+    g_idle_command = read;
+    touch_status_flag &= ~TOUCH_INTERRUPT_ENABLED;
+    thread1_loop_step();
+    CHECK(!g_idle_command && g_enqueue_calls == 1 && shell_function == cmd_sd_read);
+    CHECK(g_wfi_calls == 1);
+    CHECK(g_stream_write_calls == 0 && !g_file_open && !g_shell_out_len);
+    g_touch_during_transfer = true;
+    thread1_loop_step();
+    CHECK(!shell_function && g_wake_result == MSG_OK && g_wfi_calls == 1);
+    CHECK(g_transfer_bytes == sizeof(uint32_t) + strlen(g_sd_text));
+    CHECK(!g_file_open && !g_shell_out_len);
+  }
+}
+
+static void press_local_lever(void) {
+  host_gpioa.IDR = BUTTON_PUSH;
+  handle_button_interrupt(0);
+  ui_process();
+}
+
+static void finish_local_input_with_config_waiting(void) {
+  press_local_lever();
+  CHECK(ui_mode == UI_MENU && shell_function == cmd_config && g_wake_result == 99);
+  host_gpioa.IDR = 0;
+  thread1_loop_step();
+}
+
+static void consume_remote_press(void) {
+  remote_touch_set(REMOTE_PRESS, 100, 100);
+  CHECK(touch_check() == EVT_TOUCH_PRESSED);
+}
+
 static void test_workspace_handoff(void) {
   reset_wi12_state();
   sweep_mode = 0;
@@ -659,6 +728,36 @@ static void test_workspace_handoff(void) {
   VNAShell_executeLine(data);
   CHECK(g_wake_result == MSG_OK && g_enqueue_calls == 1);
   CHECK(strstr(g_shell_out, "err: busy") == NULL);
+
+  // A local input handler can wait indefinitely. Release queued workspace
+  // operations before that wait, but let ordinary config complete afterwards.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  g_while_parked = press_local_lever;
+  char list[] = "sd_list";
+  VNAShell_executeLine(list);
+  CHECK(g_enqueue_calls == 1 && g_wake_result == MSG_RESET && !shell_function);
+  CHECK(!strcmp(g_shell_out, "err: busy\r\n") && ui_mode == UI_MENU);
+  char capture[] = "capture";
+  VNAShell_executeLine(capture);
+  CHECK(g_enqueue_calls == 1 && !shell_function && g_stream_write_calls == 0);
+
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  g_while_parked = finish_local_input_with_config_waiting;
+  char query_config[] = "config";
+  VNAShell_executeLine(query_config);
+  CHECK(g_wake_result == MSG_OK && strstr(g_shell_out, "usage: config"));
+
+  // A config queued just before a remote press must release the host for its
+  // matching release. Cancellation must work before the handler blocks.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE;
+  g_while_parked = consume_remote_press;
+  char pending_config[] = "config";
+  VNAShell_executeLine(pending_config);
+  CHECK(g_enqueue_calls == 1 && g_wake_result == MSG_RESET && !shell_function);
+  CHECK(!strcmp(g_shell_out, "err: busy\r\n"));
 
   // A pending config is released for retry if the UI enters file I/O.
   reset_wi12_state();
@@ -701,6 +800,7 @@ static void test_workspace_handoff(void) {
 }
 
 int main(void) {
+  test_idle_workspace_admission();
   test_workspace_handoff();
   test_shell_stream_and_args_concurrency();
   test_ui_busy_mutex_and_sd_hooks();
