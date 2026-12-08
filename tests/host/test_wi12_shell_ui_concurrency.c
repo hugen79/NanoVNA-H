@@ -101,6 +101,7 @@ const uint8_t numfont16x22[20 * 11] = {0};
 
 static int g_sys_lock_depth = 0;
 static int g_enqueue_calls = 0;
+static bool g_touch_in_timed_dialog;
 static void (*g_while_parked)(void);
 static msg_t g_wake_result;
 static bool g_touch_during_transfer;
@@ -159,6 +160,14 @@ void host_wfi_hook(void) {
 
 void chThdSleepMilliseconds(uint32_t ms) {
   host_systime += MS2ST(ms);
+  if (g_touch_in_timed_dialog && ms == 2000) {
+    g_touch_in_timed_dialog = false;
+    remote_touch_set(REMOTE_PRESS, 10, 10);
+    remote_touch_set(REMOTE_RELEASE, 10, 10);
+    char cfg[] = "config";
+    VNAShell_executeLine(cfg);
+    CHECK(g_enqueue_calls == 1 && !strstr(g_shell_out, "err: busy"));
+  }
   if (g_preempt_shell_on_sleep && g_current_thread == &host_thread_ui) {
     g_preempt_shell_on_sleep = false;
     g_preempt_shell_calls++;
@@ -665,6 +674,7 @@ static void test_workspace_handoff(void) {
   reset_wi12_state();
   sweep_mode = SWEEP_UI_MODE;
   remote_touch_set(REMOTE_PRESS, 100, 100);
+  CHECK(touch_check() == EVT_TOUCH_PRESSED);
   char query[] = "config";
   VNAShell_executeLine(query);
   CHECK(g_enqueue_calls == 0 && !strcmp(g_shell_out, "err: busy\r\n"));
@@ -673,6 +683,13 @@ static void test_workspace_handoff(void) {
   CHECK(g_enqueue_calls == 0);
   thread1_loop_step();
   CHECK(!(sweep_mode & SWEEP_REMOTE_MODAL));
+
+  // Remote input queued while a timed physical dialog sleeps can wait normally.
+  reset_wi12_state();
+  sweep_mode = SWEEP_UI_MODE | SWEEP_REMOTE_MODAL;
+  g_touch_in_timed_dialog = true;
+  ui_message_box(NULL, "Waiting", 2000);
+  CHECK(!g_touch_in_timed_dialog && !(sweep_mode & SWEEP_REMOTE_MODAL));
 
   // A flip inside a script flushes the full draw only after file closure.
   reset_wi12_state();

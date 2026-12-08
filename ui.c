@@ -410,8 +410,6 @@ void remote_touch_set(uint16_t state, int16_t x, int16_t y) {
     if (y != -1) last_touch_y = y;
   }
   osalSysUnlock();
-  if (state == REMOTE_PRESS && (sweep_mode & SWEEP_UI_MODE))
-    shell_ui_claim(SWEEP_REMOTE_MODAL);
   handle_touch_interrupt();
 }
 #endif
@@ -495,6 +493,10 @@ static int touch_check(void) {
       stat = (remote == REMOTE_PRESS);
     }
     osalSysUnlock();
+    // A queued config can wait until the UI actually consumes remote input.
+    // If this handler now needs another event, release the console for it.
+    if (remote != REMOTE_NONE && (sweep_mode & (SWEEP_UI_MODE | SWEEP_REMOTE_MODAL)) == SWEEP_UI_MODE)
+      shell_ui_claim(SWEEP_REMOTE_MODAL);
 #endif
   }
 
@@ -559,6 +561,12 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     request_to_redraw(REDRAW_AREA);
   }
 
+  if (delay) {
+    // This dialog completes on its timer, even if USB touch input is pending.
+    osalSysLock();
+    sweep_mode &= ~SWEEP_REMOTE_MODAL;
+    osalSysUnlock();
+  }
   do {
     chThdSleepMilliseconds(delay == 0 ? 50 : delay);
   } while (delay == 0 && btn_check() != EVT_BUTTON_SINGLE_CLICK && touch_check() != EVT_TOUCH_PRESSED);
@@ -4041,12 +4049,6 @@ static void ui_process_touch(void) {
   int status = touch_check();
   if (status == EVT_TOUCH_PRESSED || status == EVT_TOUCH_DOWN) {
     touch_position(&touch_x, &touch_y);
-#ifdef __REMOTE_DESKTOP__
-    // A press can arrive before Thread1 enters the UI. Its handler may wait
-    // for the same console to deliver the next touch or release.
-    if (touch_remote != REMOTE_NONE)
-      shell_ui_claim(SWEEP_REMOTE_MODAL);
-#endif
     ui_handler[ui_mode].touch(touch_x, touch_y);
   }
 }
