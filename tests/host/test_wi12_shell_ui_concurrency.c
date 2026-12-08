@@ -799,7 +799,20 @@ static void test_workspace_handoff(void) {
   CHECK(fabsf(current_props._electrical_delay[1] - 55e-12f) < 1e-18f);
 }
 
+static void test_power_breaks_sweep(void) {
+  reset_wi12_state();
+  current_props._power = 0;
+  operation_requested = OP_NONE;
+  char power[] = "power 2";
+  VNAShell_executeLine(power);
+  CHECK(shell_function == cmd_power && (operation_requested & OP_CONSOLE));
+  CHECK(current_props._power == 0);
+  thread1_loop_step();
+  CHECK(!shell_function && current_props._power == 2 && !g_wfi_calls);
+}
+
 int main(void) {
+  test_power_breaks_sweep();
   test_idle_workspace_admission();
   test_workspace_handoff();
   test_shell_stream_and_args_concurrency();

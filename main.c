@@ -1710,11 +1710,12 @@ touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
   bool has_channels = (capture_flags & required_channels) == required_channels;
   if (capture_flags & CAPTURE_FROZEN)
     return has_channels ? TOUCHSTONE_READY : TOUCHSTONE_MISSING_CHANNEL;
-  if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) {
-    return reacquire_sweep(0) ? TOUCHSTONE_RESTORE_TIME : TOUCHSTONE_UNAVAILABLE;
-  }
-  if (!has_channels && !reacquire_sweep(0)) return TOUCHSTONE_UNAVAILABLE;
-  return TOUCHSTONE_READY;
+  bool time_domain = (props_mode & DOMAIN_MODE) == DOMAIN_TIME;
+  if (!time_domain && has_channels) return TOUCHSTONE_READY;
+  // Paused generator recovery may retain an ordinary display frame while
+  // DMA is unconfirmed. Only existing frequency-domain channels can be used.
+  if (recovery_grid != RECOVERY_IDLE || !reacquire_sweep(0)) return TOUCHSTONE_UNAVAILABLE;
+  return time_domain ? TOUCHSTONE_RESTORE_TIME : TOUCHSTONE_READY;
 }
 
 bool sweep_capture_is_frozen(void) {
@@ -3359,7 +3360,7 @@ static const VNAShellCommand commands[] =
     {"frequencies" , cmd_frequencies , 0},
     {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
     {"sweep"       , cmd_sweep       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
-    {"power"       , cmd_power       , CMD_WAIT_MUTEX|CMD_RUN_IN_LOAD},
+    {"power"       , cmd_power       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #ifdef USE_VARIABLE_OFFSET
     {"offset"      , cmd_offset      , CMD_WAIT_MUTEX|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
@@ -3381,7 +3382,7 @@ static const VNAShellCommand commands[] =
     {"dump"        , cmd_dump        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP},
 #endif
 #ifdef ENABLE_PORT_COMMAND
-    {"port"        , cmd_port        , CMD_WAIT_MUTEX|CMD_RUN_IN_LOAD},
+    {"port"        , cmd_port        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #endif
 #ifdef ENABLE_STAT_COMMAND
     {"stat"        , cmd_stat        , CMD_WAIT_MUTEX},

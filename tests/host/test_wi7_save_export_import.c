@@ -1751,9 +1751,33 @@ static void test_i2c_measurement_fault(void) {
   recovery_grid = RECOVERY_IDLE;
 }
 
+static void test_paused_export_during_i2c_recovery(void) {
+  reset_host_state();
+  trace[0].enabled = true;
+  trace[0].channel = 0;
+  capture_flags = SWEEP_CH0_MEASURE; // only the reflection channel is coherent
+  recovery_grid = RECOVERY_IDLE;
+  rf_i2c_failed = true;
+  g_stall_after_samples = 0; // codec clock has not started
+  for (unsigned m = 0; m < MARKERS_MAX; ++m) markers[m].enabled = false;
+  thread1_loop_step();
+  CHECK(recovery_grid == RECOVERY_VERIFY_DMA && !rf_i2c_failed);
+  CHECK(prepare_touchstone_export(SWEEP_CH0_MEASURE) == TOUCHSTONE_READY);
+  const unsigned char existing[] = "existing measurement";
+  sd_load_bytes(existing, sizeof(existing));
+  ui_save_file("existing", FMT_S2P_FILE); // needs an unmeasured channel
+  CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+  props_mode |= DOMAIN_TIME;
+  ui_save_file("existing", FMT_S1P_FILE); // needs a fresh frequency-domain sweep
+  CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+  CHECK(!g_mounts && !g_sd_write_calls && !g_stall_wakes);
+  CHECK(g_sd_size == sizeof(existing) && !memcmp(g_sd_buf, existing, sizeof(existing)));
+  recovery_grid = RECOVERY_IDLE;
+}
 int main(void) {
   test_i2c_measurement_fault();
   test_sd_read_frames();
+  test_paused_export_during_i2c_recovery();
   test_syn22_data_and_snp_domain_time();
   test_scan_capture_channels();
   test_host_grid_td_export();
