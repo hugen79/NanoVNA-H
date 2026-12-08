@@ -125,6 +125,10 @@ uint8_t sweep_mode = SWEEP_ENABLE;
 static uint16_t pre_scan_sweep_points = POINTS_COUNT_DEFAULT;
 // current sweep point (used for continue sweep if user break)
 static uint16_t p_sweep = 0;
+// Low two bits identify channels with complete frequency-domain data on the active grid.
+// A queued command or UI load may replace a sweep before the loop presents it.
+#define CAPTURE_PENDING_DISPLAY (1U << 2)
+static uint8_t capture_flags;
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
@@ -225,10 +229,10 @@ static void measurementDataSmooth(uint16_t ch_mask){
 
 static inline void thread1_loop_step(void)
 {
-  bool completed = false;
   uint16_t mask = get_sweep_mask();
   if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
-    completed = sweep(true, mask);
+    if (sweep(true, mask))
+      capture_flags |= CAPTURE_PENDING_DISPLAY;
     sweep_mode&=~SWEEP_ONCE;
   } else {
     __WFI();
@@ -247,7 +251,8 @@ static inline void thread1_loop_step(void)
   ui_process();
   sweep_mode&=~SWEEP_UI_MODE;
   // Process collected data, calculate trace coordinates and plot only if scan completed
-  if (completed) {
+  if (capture_flags & CAPTURE_PENDING_DISPLAY) {
+    capture_flags &= ~CAPTURE_PENDING_DISPLAY;
 #ifdef __USE_SMOOTH__
 //    START_PROFILE;
     if (smooth_factor)
@@ -319,15 +324,6 @@ toggle_sweep(void)
     restore_sweep_grid();
 }
 
-bool
-prepare_touchstone_export(void)
-{
-  bool is_td = (props_mode & DOMAIN_MODE) == DOMAIN_TIME;
-  if (is_td || p_sweep < sweep_points)
-    sweep(false, get_sweep_mask());
-  return is_td;
-}
-
 void
 restore_domain_mode(void)
 {
@@ -336,9 +332,18 @@ restore_domain_mode(void)
 }
 
 void
-mark_sweep_complete(void)
+mark_imported_sweep(void)
 {
+  // The S1P reader defines S21 as zero; the S2P reader supplies both channels.
+  capture_flags = SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   p_sweep = sweep_points;
+}
+
+void
+invalidate_sweep_capture(void)
+{
+  capture_flags = 0;
+  p_sweep = 0;
 }
 
 //
@@ -410,6 +415,7 @@ static float kaiser_window_ext(uint32_t k, uint32_t n, uint16_t beta) {
 static void
 transform_domain(uint16_t ch_mask)
 {
+  capture_flags = 0; // The transform overwrites frequency-domain samples in place.
   // use spi_buffer as temporary buffer and calculate ifft for time domain
   // Need 2 * sizeof(float) * FFT_SIZE bytes for work
 #if 2*4*FFT_SIZE > (SPI_BUFFER_SIZE * LCD_PIXEL_SIZE)
@@ -1140,10 +1146,7 @@ extern uint16_t timings[16];
   wait_count = cnt; \
 } while (0)
 #define DSP_WAIT         while (wait_count) {__WFI();}
-#define RESET_SWEEP      {p_sweep = 0;}
 
-#define SWEEP_CH0_MEASURE           (1<< 0)
-#define SWEEP_CH1_MEASURE           (1<< 1)
 #define SWEEP_APPLY_EDELAY_S11      (1<< 2)
 #define SWEEP_APPLY_EDELAY_S21      (1<< 3)
 #define SWEEP_APPLY_S21_OFFSET      (1<< 4)
@@ -1204,7 +1207,9 @@ static void applyOffset(float data[2], float offset){
 // main loop for measurement
 static bool sweep(bool break_on_operation, uint16_t mask)
 {
-  if (p_sweep>=sweep_points || break_on_operation == false) RESET_SWEEP;
+  capture_flags = 0;
+  if (p_sweep >= sweep_points || !break_on_operation)
+    p_sweep = 0;
   if (break_on_operation && mask == 0)
     return false;
   float data[4] = {0};
@@ -1294,7 +1299,10 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 //  STOP_PROFILE;
   // blink LED while scanning
   palSetPad(GPIOC, GPIOC_LED);
-  return p_sweep == sweep_points;
+  if (p_sweep != sweep_points)
+    return false;
+  capture_flags = mask & (SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE);
+  return true;
 }
 
 #ifdef ENABLED_DUMP_COMMAND
@@ -1391,6 +1399,7 @@ static freq_t frequencies[SWEEP_POINTS_MAX];
 static void
 set_frequencies(freq_t start, freq_t stop, uint16_t points)
 {
+  invalidate_sweep_capture();
   uint32_t i;
   if (points <= 1) {
     frequencies[0] = start;
@@ -1424,6 +1433,7 @@ static uint16_t _f_points;
 static void
 set_frequencies(freq_t start, freq_t stop, uint16_t points)
 {
+  invalidate_sweep_capture();
   _f_start = start;
   if (points <= 1) {
     _f_points = 1;
@@ -1442,6 +1452,33 @@ freq_t getFrequencyStep(void) {return _f_delta;}
 
 static bool needInterpolate(freq_t start, freq_t stop, uint16_t points){
   return start != cal_frequency0 || stop != cal_frequency1 || points != cal_sweep_points;
+}
+
+void reacquire_sweep(void)
+{
+  uint16_t mask = get_sweep_mask() | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+  // CALSTAT_INTERPOLATED describes the configured grid. A host scan can leave a
+  // different active grid without changing those persistent calibration flags.
+  if (sweep_mode & SWEEP_SCAN_GRID) {
+    mask &= ~SWEEP_USE_INTERPOLATION;
+    if (needInterpolate(getFrequency(0), getFrequency(sweep_points - 1), sweep_points))
+      mask |= SWEEP_USE_INTERPOLATION;
+  }
+  sweep(false, mask);
+}
+
+touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
+{
+  if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) {
+    reacquire_sweep();
+    return TOUCHSTONE_RESTORE_TIME;
+  }
+  if ((capture_flags & required_channels) != required_channels) {
+    if (sweep_mode & SWEEP_SCAN_GRID)
+      return TOUCHSTONE_MISSING_CHANNEL;
+    reacquire_sweep();
+  }
+  return TOUCHSTONE_READY;
 }
 
 #define SCAN_MASK_OUT_FREQ       0b00000001
@@ -1613,7 +1650,6 @@ update_frequencies(void)
     cal_status&= ~CALSTAT_INTERPOLATED;
 
   request_to_redraw(REDRAW_BACKUP | REDRAW_PLOT | REDRAW_CAL_STATUS | REDRAW_FREQUENCY | REDRAW_AREA);
-  RESET_SWEEP;
 }
 
 void
@@ -2014,6 +2050,7 @@ cal_collect(uint16_t type)
     }
   }
 
+  invalidate_sweep_capture(); // Calibration standards are not DUT measurements.
   config._bandwidth = bw;          // restore
   request_to_redraw(REDRAW_CAL_STATUS);
 }

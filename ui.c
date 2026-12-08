@@ -1584,6 +1584,8 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
     st->prev = freq;
     st->stop = freq;
   } else {
+    if (st->count == 0)
+      invalidate_sweep_capture();
     measured[0][st->count][0] = my_atof(args[1]);
     measured[0][st->count][1] = my_atof(args[2]);
     if (format == FMT_S2P_FILE) {
@@ -1671,7 +1673,7 @@ static FILE_LOAD_CALLBACK(load_snp) {
   current_props._sweep_points = st.count;
   set_sweep_frequency(ST_START, st.start);
   set_sweep_frequency(ST_STOP, st.stop);
-  mark_sweep_complete();
+  mark_imported_sweep();
   request_to_redraw(REDRAW_PLOT);
   return NULL;
 }
@@ -2129,25 +2131,29 @@ static void ui_save_file(char *name, uint8_t format) {
   }
   else
     plot_printf(fs_filename, FF_LFN_BUF, "%s.%s", name, file_opt[format].ext);
-  // Capture untransformed frequency-domain sweep before saving Touchstone
-  bool restore_td = false;
-  if (format == FMT_S1P_FILE || format == FMT_S2P_FILE)
-    restore_td = prepare_touchstone_export();
-
-  FRESULT res = ui_create_file(fs_filename);
-  if (res == FR_OK) {
-    res = save(fs_file, format);
-    FRESULT close_res = f_close(fs_file);
-    if (res == FR_OK)
-      res = close_res;
+  touchstone_capture_t capture = TOUCHSTONE_READY;
+  if (format == FMT_S1P_FILE || format == FMT_S2P_FILE) {
+    uint8_t channels = format == FMT_S1P_FILE ? SWEEP_CH0_MEASURE : SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+    capture = prepare_touchstone_export(channels);
   }
-  if (restore_td) {
+  const char *message = "Scan lacks channel";
+  if (capture != TOUCHSTONE_MISSING_CHANNEL) {
+    FRESULT res = ui_create_file(fs_filename);
+    if (res == FR_OK) {
+      res = save(fs_file, format);
+      FRESULT close_res = f_close(fs_file);
+      if (res == FR_OK)
+        res = close_res;
+    }
+    message = res == FR_OK ? fs_filename : "  Fail write  ";
+  }
+  if (capture == TOUCHSTONE_RESTORE_TIME) {
     restore_domain_mode();
     request_to_redraw(REDRAW_PLOT);
   }
   sweep_mode &= ~SWEEP_UI_BUSY;
   if (keyboard_temp == 1) toggle_sweep();
-  ui_message_box("SD CARD SAVE", res == FR_OK ? fs_filename : "  Fail write  ", 2000);
+  ui_message_box("SD CARD SAVE", message, 2000);
   request_to_redraw(REDRAW_AREA|REDRAW_FREQUENCY);
   ui_mode_normal();
 }

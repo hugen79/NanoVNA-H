@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define HOST_CUSTOM_STREAM_HOOKS
 #include "tests/host/stubs/hal.h"
 
 static GPIO_TypeDef host_gpioa, host_gpiob;
@@ -139,6 +140,14 @@ static size_t host_stream_write(void *ip, const uint8_t *bp, size_t n) {
   for (size_t i = 0; i < n; i++)
     host_stream_put(ip, bp[i]);
   return n;
+}
+size_t streamWrite(void *stream, const void *data, size_t size) {
+  HostStream *target = stream;
+  return target->vmt->write(target, data, size);
+}
+size_t streamRead(void *stream, void *data, size_t size) {
+  (void)stream; (void)data; (void)size;
+  return 0;
 }
 static const HostStreamVMT g_host_stream_vmt = { host_stream_write, NULL, host_stream_put, NULL };
 static HostStream g_host_stream = { &g_host_stream_vmt };
@@ -455,18 +464,156 @@ static void test_syn22_data_and_snp_domain_time(void) {
   CHECK(strstr((const char *)g_sd_buf, "1000000  0.100000000 -0.200000000") != NULL);
   CHECK(strstr((const char *)g_sd_buf, "0.800000000") == NULL);
 
+  ui_save_file("reexport", FMT_S2P_FILE);
+  g_sd_buf[g_sd_size] = '\0';
+  CHECK(g_sweep_sample_calls == 0);
+  CHECK(strstr((char *)g_sd_buf, "1000000  0.100000000 -0.200000000  0.000000000  0.000000000") != NULL);
+
   // Interrupted/partial sweep (p_sweep < sweep_points) also triggers a full sweep before Touchstone save
   reset_host_state();
   props_mode = DOMAIN_FREQ;
-  p_sweep = 5;
   g_inject_sample = true;
+  mark_imported_sweep();
+  operation_requested = OP_CONSOLE;
+  CHECK(!sweep(true, get_sweep_mask()));
+  operation_requested = OP_NONE;
+  int partial_samples = g_sweep_sample_calls;
   g_mock_s11[0] = -0.75f; g_mock_s11[1] = 0.25f;
   g_mock_s21[0] = 0.5f;   g_mock_s21[1] = -0.125f;
   ui_save_file("part", FMT_S2P_FILE);
-  CHECK(g_sweep_sample_calls == sweep_points * 2);
+  CHECK(g_sweep_sample_calls == partial_samples + sweep_points * 2);
   g_sd_buf[g_sd_size] = '\0';
   CHECK(strstr((const char *)g_sd_buf, "-0.750000000  0.250000000  0.500000000 -0.125000000") != NULL);
   CHECK(g_fft_calls == 0);
+}
+
+static void check_missing_scan_channel(uint8_t format) {
+  const char previous[] = "previous file";
+  sd_load_bytes(previous, sizeof(previous));
+  reset_lcd_capture();
+  int samples_before = g_sweep_sample_calls;
+  ui_save_file("existing", format);
+  CHECK(strcmp(g_msgbox_txt, "Scan lacks channel") == 0);
+  CHECK(g_sweep_sample_calls == samples_before);
+  CHECK(g_sd_size == sizeof(previous) && memcmp(g_sd_buf, previous, sizeof(previous)) == 0);
+}
+
+static void test_scan_capture_channels(void) {
+  reset_host_state();
+  g_inject_sample = true;
+  g_mock_s11[0] = 0.25f;  g_mock_s11[1] = -0.5f;
+  g_mock_s21[0] = 0.125f; g_mock_s21[1] = 0.375f;
+  char *both[] = {"1000000", "21000000", "21", "7"};
+  cmd_scan(4, both);
+  CHECK(g_sweep_sample_calls == 42);
+  ui_save_file("both", FMT_S2P_FILE);
+  CHECK(g_sweep_sample_calls == 42);
+  CHECK(strstr((char *)g_sd_buf, "1000000  0.250000000 -0.500000000  0.125000000  0.375000000") != NULL);
+
+  char *scan[] = {"2000000", "42000000", "21", "3"};
+  g_mock_s11[0] = 0.5f;
+  reset_shell();
+  cmd_scan(4, scan);
+  CHECK(g_sweep_sample_calls == 63);
+  CHECK(strstr(g_shell_out, "2000000 0.500000000 -0.500000000 ") == g_shell_out);
+  check_missing_scan_channel(FMT_S2P_FILE);
+  ui_save_file("reflection", FMT_S1P_FILE);
+  CHECK(g_sweep_sample_calls == 63);
+  CHECK(strstr((char *)g_sd_buf, "2000000  0.500000000 -0.500000000") != NULL);
+
+  scan[3] = "1";
+  cmd_scan(4, scan);
+  check_missing_scan_channel(FMT_S1P_FILE);
+  check_missing_scan_channel(FMT_S2P_FILE);
+
+  // An enhanced S21-only scan also measures S11, but only emits S21 on USB.
+  cal_status = CALSTAT_APPLY;
+  cal_sweep_points = 21;
+  cal_frequency0 = 2000000;
+  cal_frequency1 = 42000000;
+  cal_eterm_defaults();
+  scan[3] = "132"; // binary + S21
+  reset_shell();
+  cmd_scan(4, scan);
+  CHECK(g_sweep_sample_calls == 84);
+  CHECK(g_shell_out_len == 4 + 21 * 2 * sizeof(float));
+  const uint16_t wire_header[] = {132, 21};
+  CHECK(memcmp(g_shell_out, wire_header, sizeof(wire_header)) == 0);
+  CHECK(memcmp(g_shell_out + sizeof(wire_header), g_mock_s21, sizeof(g_mock_s21)) == 0);
+  check_missing_scan_channel(FMT_S1P_FILE);
+  check_missing_scan_channel(FMT_S2P_FILE);
+  cal_status |= CALSTAT_ENHANCED_RESPONSE;
+  reset_shell();
+  cmd_scan(4, scan);
+  CHECK(g_sweep_sample_calls == 126);
+  CHECK(g_shell_out_len == 4 + 21 * 2 * sizeof(float));
+  CHECK(memcmp(g_shell_out, wire_header, sizeof(wire_header)) == 0);
+  CHECK(memcmp(g_shell_out + sizeof(wire_header), g_mock_s21, sizeof(g_mock_s21)) == 0);
+  ui_save_file("enhanced", FMT_S2P_FILE);
+  CHECK(g_sweep_sample_calls == 126);
+  CHECK(strstr((char *)g_sd_buf, "2000000  0.500000000 -0.500000000  0.125000000  0.375000000") != NULL);
+
+  // Calibration collected one raw standard. Saving a DUT trace takes a new measurement.
+  cal_collect(CAL_OPEN);
+  int before = g_sweep_sample_calls;
+  g_mock_s11[0] = -0.75f;
+  ui_save_file("dut", FMT_S1P_FILE);
+  CHECK(g_sweep_sample_calls == before + 2 * sweep_points);
+  CHECK(strstr((char *)g_sd_buf, "1000000 -0.750000000 -0.500000000") != NULL);
+}
+
+static void test_host_grid_td_export(void) {
+  reset_host_state();
+  props_mode = DOMAIN_TIME;
+  g_inject_sample = true;
+  g_mock_s11[0] = g_mock_s11[1] = 0;
+  cal_frequency0 = frequency0;
+  cal_frequency1 = frequency1;
+  cal_sweep_points = sweep_points;
+  cal_status = CALSTAT_LOAD | CALSTAT_APPLY;
+  cal_eterm_defaults();
+  for (int i = 0; i < sweep_points; i++) {
+    cal_data[ETERM_ED][i][0] = (float)i;
+    cal_data[ETERM_ED][i][1] = 0;
+  }
+
+  // The queued scan replaces a just-completed live sweep before its display processing.
+  char command[] = "scan 2000000 42000000 21 3";
+  const VNAShellCommand *scp = VNAShell_parceLine(command);
+  CHECK(scp && scp->sc_function == cmd_scan);
+  shell_function = scp->sc_function;
+  sweep_mode = SWEEP_ENABLE;
+  operation_requested = OP_NONE;
+  thread1_loop_step();
+  CHECK((sweep_mode & SWEEP_SCAN_GRID) && !(sweep_mode & SWEEP_ENABLE));
+  CHECK(g_fft_calls == 0 && g_sweep_sample_calls == 63);
+  CHECK(measured[0][0][0] == -1.0f);
+
+  // TD save reacquires both channels on the temporary grid, interpolating its first point at 2 MHz.
+  ui_save_file("td-host", FMT_S2P_FILE);
+  CHECK(g_sweep_sample_calls == 105 && g_fft_calls == 2);
+  CHECK(strstr((char *)g_sd_buf, "2000000 -1.000000000") != NULL);
+}
+
+static void test_export_restores_td_on_io_error(void) {
+  for (int failure = 0; failure < 3; failure++) {
+    reset_host_state();
+    props_mode = DOMAIN_TIME;
+    g_inject_sample = true;
+    if (failure == 0) g_sd_open_res = FR_DENIED;
+    if (failure == 1) g_sd_short_write_on_call = 0;
+    if (failure == 2) g_sd_close_res = FR_DISK_ERR;
+    ui_save_file("td", FMT_S1P_FILE);
+    CHECK(strstr(g_msgbox_txt, "Fail write") != NULL);
+    CHECK(g_fft_calls == 2 && (props_mode & DOMAIN_MODE) == DOMAIN_TIME);
+    CHECK(g_sweep_sample_calls == 2 * sweep_points);
+
+    // The user disabled the transform while paused; the arrays still contain TD samples.
+    props_mode = DOMAIN_FREQ;
+    reset_sd_mock();
+    ui_save_file("fd", FMT_S1P_FILE);
+    CHECK(g_sweep_sample_calls == 4 * sweep_points);
+  }
 }
 
 static void test_syn25_sd_write_and_close_errors(void) {
@@ -544,7 +691,7 @@ static void test_syn29_digit_separator_isolation(void) {
   CHECK(strchr(g_shell_out, ',') == NULL);
 
   // Touchstone .s1p and .s2p exports MUST use '.'
-  p_sweep = sweep_points;
+  mark_imported_sweep();
   measured[1][0][0] = 0.5f;
   measured[1][0][1] = -0.25f;
   ui_save_file("dot_s1p", FMT_S1P_FILE);
@@ -831,6 +978,9 @@ static void test_syn43_no_format_string_injection(void) {
 
 int main(void) {
   test_syn22_data_and_snp_domain_time();
+  test_scan_capture_channels();
+  test_host_grid_td_export();
+  test_export_restores_td_on_io_error();
   test_syn25_sd_write_and_close_errors();
   test_syn29_digit_separator_isolation();
   test_syn26_cal_checksum_and_load_cal();

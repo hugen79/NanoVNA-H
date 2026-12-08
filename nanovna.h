@@ -1465,9 +1465,18 @@ int plot_printf_dot(char *str, int size, const char *fmt, ...);
 int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap);
 uint32_t properties_checksum_step(uint32_t value, const void *start, size_t len);
 uint32_t properties_checksum(const properties_t *src);
-bool prepare_touchstone_export(void);
+#define SWEEP_CH0_MEASURE (1U << 0)
+#define SWEEP_CH1_MEASURE (1U << 1)
+typedef enum {
+  TOUCHSTONE_READY,
+  TOUCHSTONE_RESTORE_TIME,
+  TOUCHSTONE_MISSING_CHANNEL
+} touchstone_capture_t;
+touchstone_capture_t prepare_touchstone_export(uint8_t required_channels);
+void reacquire_sweep(void);
+void invalidate_sweep_capture(void);
 void restore_domain_mode(void);
-void mark_sweep_complete(void);
+void mark_imported_sweep(void);
 #define PULSE do { palClearPad(GPIOC, GPIOC_LED); palSetPad(GPIOC, GPIOC_LED);} while(0)
 
 #define ARRAY_COUNT(a)    (sizeof(a)/sizeof(*(a)))
