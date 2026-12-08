@@ -4055,8 +4055,8 @@ void ui_process(void) {
 #ifdef __USE_SD_CARD__
   if (save_retry_notice && try_begin_measurement_io()) {
     save_retry_notice = false;
-    ui_message_box("SD CARD SAVE", "Busy. Retry", 2000);
     end_measurement_io();
+    ui_message_box("SD CARD SAVE", "Busy. Retry", 2000);
   }
 #endif
 #ifdef __SD_FILE_BROWSER__
