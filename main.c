@@ -1955,17 +1955,14 @@ VNA_SHELL_FUNCTION(cmd_sweep)
   if (argc >= 1) value0 = my_atoui(argv[0]);
   if (argc >= 2) value1 = my_atoui(argv[1]);
   if (argc >= 3) value2 = my_atoui(argv[2]);
-#if MAX_FREQ_TYPE != 5
-#error "Sweep mode possibly changed, check cmd_sweep function"
-#endif
   // Parse sweep {start|stop|center|span|cw|step|var} {freq(Hz)}
-  // get enum ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW, ST_STEP, ST_VAR
   static const char sweep_cmd[] = "start|stop|center|span|cw|step|var";
+  static const uint8_t sweep_types[] = {ST_START, ST_STOP, ST_CENTER, ST_SPAN, ST_CW, ST_STEP, ST_VAR};
   if (argc == 2 && value0 == 0) {
     int type = get_str_index(argv[0], sweep_cmd);
     if (type == -1)
       goto usage;
-    set_sweep_frequency(type, value1);
+    set_sweep_frequency(sweep_types[type], value1);
     return;
   }
   //  Parse sweep {start(Hz)} [stop(Hz)]
