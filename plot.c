@@ -1471,7 +1471,7 @@ static void draw_cell(int x0, int y0) {
   for (t = 0; t < TRACES_MAX; t++) {
     if (trace[t].enabled) {
       trace_type |= (1 << trace[t].type);
-      if (trace[t].type == TRC_SMITH && !ADMIT_MARKER_VALUE(trace[t].smith_format)) trace_type|= (1<<31);
+      if (trace[t].type == TRC_SMITH && !ADMIT_MARKER_VALUE(trace[t].smith_format)) trace_type|= (1U << 31);
     }
   }
   c = GET_PALTETTE_COLOR(LCD_GRID_COLOR);
@@ -1493,7 +1493,7 @@ static void draw_cell(int x0, int y0) {
   }
   // Smith greed
   if (trace_type & (1 << TRC_SMITH)) {
-    if (trace_type & (1<<31))
+    if (trace_type & (1U << 31))
       cell_smith_grid(x0, y0, w, h, c);
     else
       cell_admit_grid(x0, y0, w, h, c);
