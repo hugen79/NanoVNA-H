@@ -191,7 +191,7 @@
 #else
 #define FREQUENCY_THRESHOLD      290000110U
 #endif
-// PROVISIONAL (NANOVNAH-16, open to owner override):
+// Harmonic threshold bounds:
 // Lower bound (>= 257,142,858 Hz -> 260 MHz) preserves monotone reachability of
 // all rows in H4_SI5351 (7*T > 1800 MHz, 5*T > 1200 MHz, 3*T > 600 MHz) and
 // 36H/37H up to 2 GHz. Upper bound caps PLLB at the shipped proven default

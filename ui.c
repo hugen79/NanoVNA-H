@@ -2000,7 +2000,7 @@ static FILE_LOAD_CALLBACK(load_cal) {
   else if (cal_status & CALSTAT_APPLY)
     cal_eterm_defaults();
   load_properties(NO_SAVE_SLOT);
-  // PROVISIONAL (NANOVNAH-14): accept structurally valid legacy .cal files with bad checksum and warn
+  // Accept structurally valid legacy .cal files with a stale checksum, with a warning
   if (calc_crc != file_crc)
     return "Bad CRC! Loaded";
   return NULL;
@@ -2129,7 +2129,7 @@ static void ui_save_file(char *name, uint8_t format) {
   }
   else
     plot_printf(fs_filename, FF_LFN_BUF, "%s.%s", name, file_opt[format].ext);
-  // SYN-22 (NANOVNAH-12): capture untransformed frequency-domain sweep before saving Touchstone
+  // Capture untransformed frequency-domain sweep before saving Touchstone
   bool restore_td = false;
   if (format == FMT_S1P_FILE || format == FMT_S2P_FILE)
     restore_td = prepare_touchstone_export();
