@@ -22,7 +22,8 @@ static uint16_t page_count;
 static uint16_t current_page;
 static uint16_t browser_mode;
 
-#define BROWSER_DELETE    1
+#define BROWSER_DELETE       1
+#define BROWSER_IMPORT_RETRY 2
 
 // Buttons in browser
 enum {FILE_BUTTON_LEFT = 0, FILE_BUTTON_RIGHT, FILE_BUTTON_EXIT, FILE_BUTTON_DEL, FILE_BUTTON_FILE};
@@ -103,9 +104,10 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
   DIR dj;
   int cnt = sel;
   if (sd_open_dir(&dj, "", file_opt[keypad_mode].ext) != FR_OK) return false;
-  while (sd_findnext(&dj, fno) == FR_OK && cnt != 0) cnt--;
+  FRESULT found;
+  while ((found = sd_findnext(&dj, fno)) == FR_OK && cnt != 0) cnt--;
   f_closedir(&dj);
-  if (cnt != 0) return false;
+  if (found != FR_OK) return false;
 
   // Delete file if in delete mode
   if (browser_mode & BROWSER_DELETE) { f_unlink(fno->fname); return false; }
@@ -114,23 +116,40 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out) {
   if (load == NULL) return false;
   lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
   if (f_open(fs_file, fno->fname, FA_READ) != FR_OK) return false;
+  uint8_t display_domain = props_mode & (DOMAIN_MODE | TD_FUNC | TD_WINDOW);
   *error_out = load(fs_file, fno, keypad_mode);
   f_close(fs_file);
+  if (*error_out == partial_import) {
+    *error_out = "Read err: remeasured";
+    if (keypad_mode == FMT_CAL_FILE) {
+      *error_out = restore_after_cal_read_error(display_domain)
+                   ? "Read err: slot restored" : "Read err: uncalibrated";
+    }
+    remeasure_after_import_error();
+  }
   return true;
 }
 
 static void browser_open_file(int sel) {
   FILINFO fno;
   if ((uint16_t)sel >= file_count) return;
+  bool importing = keypad_mode == FMT_CAL_FILE || keypad_mode == FMT_S1P_FILE || keypad_mode == FMT_S2P_FILE;
+  if (importing && !try_begin_import()) {
+    browser_mode |= BROWSER_IMPORT_RETRY;
+    return;
+  }
+  browser_mode &= ~BROWSER_IMPORT_RETRY;
   shell_ui_claim(SWEEP_UI_BUSY);
   if (f_mount(fs_volume, "", 1) != FR_OK) {
     shell_ui_release_sd();
+    if (importing) end_import();
     return;
   }
 repeat:
   shell_ui_claim(SWEEP_UI_BUSY);
   const char *error = NULL;
   bool loaded = browser_run_file_io(sel, &fno, &error);
+  if (importing) end_import();
   shell_ui_release_sd();
   if (!loaded) return;
   // Check, need continue load next or previous file
@@ -166,6 +185,17 @@ repeat:
     else if (key == 2) break;
     if (old_sel != sel) goto repeat;
   }
+}
+
+// The preceding USB command may be drawing or using SD. Give it time to
+// finish before using the shared LCD buffer to ask the operator to retry.
+static void browser_show_import_retry(void) {
+  if (!(browser_mode & BROWSER_IMPORT_RETRY) || ui_mode != UI_BROWSER || !try_begin_import()) return;
+  lcd_set_colors(LCD_MENU_TEXT_COLOR, LCD_MENU_COLOR);
+  lcd_printf((LCD_WIDTH - FONT_STR_WIDTH(11)) / 2,
+             LCD_HEIGHT - (FILE_BOTTOM_HEIGHT + FONT_STR_HEIGHT) / 2, "%s", "Busy. Retry");
+  browser_mode &= ~BROWSER_IMPORT_RETRY;
+  end_import();
 }
 
 static void browser_draw_buttons(void) {
@@ -249,6 +279,7 @@ static void browser_key_press(int key) {
     case FILE_BUTTON_FILE:  // Open or delete file
     default:
       browser_open_file(key - FILE_BUTTON_FILE + (current_page - 1) * FILES_PER_PAGE);
+      if (browser_mode & BROWSER_IMPORT_RETRY) return;
       if (browser_mode & BROWSER_DELETE) {
         file_count = 0;                      // Reeset file count (recalculate on draw page)
         selection = -1;                      // Reset delection

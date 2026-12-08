@@ -128,8 +128,16 @@ const uint8_t numfont16x22[20 * 11] = {0};
 
 static char g_shell_out[16384];
 static size_t g_shell_out_len = 0;
+static bool g_select_import_during_tx;
 static msg_t host_stream_put(void *ip, uint8_t b) {
   (void)ip;
+  if (g_select_import_during_tx) {
+    g_select_import_during_tx = false;
+    CHECK(direct_command_active);
+    browser_key_press(FILE_BUTTON_FILE);
+    browser_show_import_retry();
+    CHECK(ui_mode == UI_BROWSER && (browser_mode & BROWSER_IMPORT_RETRY));
+  }
   if (g_shell_out_len + 1 < sizeof(g_shell_out)) {
     g_shell_out[g_shell_out_len++] = (char)b;
     g_shell_out[g_shell_out_len] = '\0';
@@ -171,6 +179,12 @@ static int     g_sd_short_write_on_call = -1;
 static int     g_sd_write_calls = 0;
 static int     g_sd_short_read_on_call = -1;
 static int     g_sd_read_calls = 0;
+static int     g_media_limit = -1;
+static bool    g_rewound, g_import_file_open, g_fault_eof;
+static bool    g_probe_admission;
+static int     g_flash_writes;
+static const char *g_browser_fixture;
+static bool    g_dir_entry_returned;
 
 static void reset_sd_mock(void) {
   memset(g_sd_buf, 0, sizeof(g_sd_buf));
@@ -184,6 +198,10 @@ static void reset_sd_mock(void) {
   g_sd_write_calls = 0;
   g_sd_short_read_on_call = -1;
   g_sd_read_calls = 0;
+  g_media_limit = -1;
+  g_rewound = g_import_file_open = g_fault_eof = false;
+  g_probe_admission = false;
+  g_browser_fixture = NULL;
 }
 
 static void sd_load_bytes(const void *data, size_t len) {
@@ -260,6 +278,7 @@ FRESULT f_mount(FATFS *fs, const TCHAR *path, BYTE opt) { (void)fs; (void)path; 
 FRESULT f_open(FIL *fp, const TCHAR *path, BYTE mode) {
   (void)fp; (void)path;
   if (g_sd_open_res != FR_OK) return g_sd_open_res;
+  if (g_browser_fixture) g_import_file_open = true;
   if (mode & FA_CREATE_ALWAYS) {
     g_sd_size = 0;
     g_sd_pos = 0;
@@ -273,6 +292,22 @@ FRESULT f_read(FIL *fp, void *buff, UINT btr, UINT *br) {
   if (g_sd_read_res != FR_OK) { if (br) *br = 0; return g_sd_read_res; }
   size_t rem = g_sd_pos < g_sd_size ? g_sd_size - g_sd_pos : 0;
   size_t n = btr < rem ? btr : rem;
+  if (g_rewound && g_media_limit >= 0) {
+    if (g_probe_admission) {
+      g_probe_admission = false;
+      char save_slot[] = "save 3";
+      VNAShell_executeLine(save_slot);
+      CHECK(strstr(g_shell_out, "err: busy") != NULL);
+    }
+    size_t remaining = (size_t)g_media_limit - g_sd_pos;
+    if (n > remaining) {
+      n = remaining;
+      memcpy(buff, g_sd_buf + g_sd_pos, n);
+      g_sd_pos += n;
+      *br = (UINT)n;
+      return g_fault_eof ? FR_OK : FR_DISK_ERR;
+    }
+  }
   if (g_sd_short_read_on_call == g_sd_read_calls && n > 0)
     n--;
   g_sd_read_calls++;
@@ -298,13 +333,27 @@ FRESULT f_write(FIL *fp, const void *b, UINT btw, UINT *bw) {
 FRESULT f_lseek(FIL *fp, FSIZE_t ofs) {
   (void)fp;
   if (ofs > g_sd_size) return FR_INT_ERR;
+  g_rewound = true;
   g_sd_pos = (size_t)ofs;
   return FR_OK;
 }
-FRESULT f_close(FIL *fp) { (void)fp; return g_sd_close_res; }
-FRESULT f_opendir(DIR *dp, const TCHAR *p) { (void)dp; (void)p; return FR_NO_PATH; }
+FRESULT f_close(FIL *fp) { (void)fp; g_import_file_open = false; return g_sd_close_res; }
+FRESULT f_opendir(DIR *dp, const TCHAR *p) {
+  (void)dp; (void)p;
+  g_dir_entry_returned = false;
+  return g_browser_fixture ? FR_OK : FR_NO_PATH;
+}
 FRESULT f_closedir(DIR *dp) { (void)dp; return FR_OK; }
-FRESULT f_readdir(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }
+FRESULT f_readdir(DIR *dp, FILINFO *fno) {
+  (void)dp;
+  memset(fno, 0, sizeof(*fno));
+  if (g_browser_fixture && !g_dir_entry_returned) {
+    snprintf(fno->fname, sizeof(fno->fname), "%s", g_browser_fixture);
+    fno->fsize = g_sd_size;
+    g_dir_entry_returned = true;
+  }
+  return FR_OK;
+}
 FRESULT f_findnext(DIR *dp, FILINFO *fno) { (void)dp; (void)fno; return FR_NO_FILE; }
 FRESULT f_unlink(const TCHAR *p) { (void)p; return FR_OK; }
 
@@ -346,7 +395,7 @@ uint32_t rtc_get_tr_bin(void) { return 0; }
 uint32_t rtc_get_dr_bin(void) { return 0; }
 void rtc_set_time(uint32_t dr, uint32_t tr) { (void)dr; (void)tr; }
 int flash_erase_pages(uint32_t addr, uint32_t sz) { (void)addr; (void)sz; return 0; }
-int flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { memcpy(d, s, sz); return 0; }
+int flash_program_half_word_buffer(uint16_t *d, uint16_t *s, uint16_t sz) { g_flash_writes++; memcpy(d, s, sz); return 0; }
 void vna_fft(float *d, int l, int dir) { (void)d; (void)l; (void)dir; }
 void vna_sincosf(float angle, float *s, float *c) {
   float rad = angle * 6.283185307179586f;
@@ -369,6 +418,8 @@ void fft(float array[][2], const uint8_t dir) {
 
 void host_wfi_hook(void) {
   if (wait_count) {
+    CHECK(!g_import_file_open);
+    if (g_browser_fixture) CHECK(import_exclusive);
     if (g_inject_sample) {
       g_sweep_sample_calls++;
       const float *src = (g_current_chan == 0) ? g_mock_s11 : g_mock_s21;
@@ -862,6 +913,7 @@ static void test_touchstone_units(void) {
     reset_sd_mock();
     CHECK(save_snp(fs_file, FMT_S2P_FILE) == FR_OK);
     g_sd_pos = 0;
+    fno.fsize = g_sd_size;
     CHECK(load_snp(fs_file, &fno, FMT_S2P_FILE) == NULL);
     CHECK(getFrequency(20) == 300000000u && measured[0][20][1] == -.25f);
     CHECK(measured[1][20][0] == 0.0f);
@@ -890,6 +942,135 @@ static void test_touchstone_units(void) {
   CHECK(snp_parse_line(low, FMT_S1P_FILE, false, &st) != NULL);
 }
 
+static void open_import(uint8_t format, const char *name) {
+  keypad_mode = format;
+  file_count = 1;
+  browser_mode = 0;
+  g_browser_fixture = name;
+  browser_open_file(0);
+  CHECK(!import_exclusive && !g_import_file_open);
+}
+
+static void test_busy_import_and_first_read_error(void) {
+  char file[2048];
+  size_t len = build_snp_text(file, sizeof(file), 51, "\n", true, false, false);
+  reset_host_state();
+  sd_load_bytes(file, len);
+  ui_mode = UI_BROWSER;
+  file_count = current_page = page_count = 1;
+  keypad_mode = FMT_S1P_FILE;
+  browser_mode = 0;
+  g_browser_fixture = "TEST.S1P";
+  measured[0][0][0] = 27.0f;
+  g_select_import_during_tx = true;
+  char version[] = "version";
+  VNAShell_executeLine(version);
+  CHECK(!g_select_import_during_tx && !direct_command_active && !import_exclusive);
+  CHECK(g_lcd_printf_calls == 0 && g_sd_read_calls == 0 && !g_import_file_open);
+  ui_process();
+  CHECK(strstr(g_lcd_log, "Busy. Retry") && !(browser_mode & BROWSER_IMPORT_RETRY));
+  CHECK(measured[0][0][0] == 27.0f && !(sweep_mode & SWEEP_ENABLE));
+  float before[2][SWEEP_POINTS_MAX][2];
+  memcpy(before, measured, sizeof(before));
+  properties_t prior_props = current_props;
+  g_sd_read_res = FR_DISK_ERR;
+  browser_key_press(FILE_BUTTON_FILE);
+  CHECK(ui_mode == UI_NORMAL && strstr(g_lcd_log, "Read err"));
+  CHECK(!import_exclusive && !g_import_file_open && g_sweep_sample_calls == 0);
+  CHECK(memcmp(measured, before, sizeof(before)) == 0 && !(sweep_mode & SWEEP_ENABLE));
+  CHECK(memcmp(&current_props, &prior_props, sizeof(prior_props)) == 0);
+  g_sd_read_res = FR_OK;
+  open_import(FMT_S1P_FILE, "TEST.S1P");
+  CHECK(sweep_points == 51);
+}
+
+static void test_snp_media_error_recovery(void) {
+  char file[4096];
+  size_t len = build_snp_text(file, sizeof(file), 51, "\n", true, false, false);
+  const int failures[] = {0, 256, (int)len - 1};
+  for (size_t i = 0; i < ARRAY_COUNT(failures); i++) {
+    reset_host_state();
+    sd_load_bytes(file, len);
+    frequency0 = 2000000u;
+    frequency1 = 90000000u;
+    sweep_points = 45;
+    update_frequencies();
+    if (i == 1) {
+      char *args[] = {"3000000", "47000000", "45", "1"};
+      cmd_scan(4, args); // frequency-only temporary grid, configured span remains 2..90 MHz
+    }
+    p_sweep = sweep_points;
+    measured[0][0][0] = 7.0f;
+    g_inject_sample = true;
+    g_media_limit = failures[i];
+    g_fault_eof = (i == 2); // short final read, including a truncated final newline
+    g_probe_admission = true;
+    int writes = g_flash_writes;
+    open_import(FMT_S1P_FILE, "TEST.S1P");
+    CHECK(g_flash_writes == writes && g_sd_write_calls == 0);
+    CHECK(strstr(g_lcd_log, "Read err") && !g_probe_admission);
+    CHECK(getFrequency(0) == (i == 1 ? 3000000u : 2000000u));
+    CHECK(getFrequency(44) == (i == 1 ? 47000000u : 90000000u));
+    CHECK(!!(sweep_mode & SWEEP_SCAN_GRID) == (i == 1));
+    CHECK(sweep_points == 45 && p_sweep == 45 && !(sweep_mode & SWEEP_ENABLE));
+    if (i == 0) {
+      CHECK(g_sweep_sample_calls == 0 && measured[0][0][0] == 7.0f);
+    } else {
+      CHECK(strstr(g_lcd_log, "remeasured") && g_sweep_sample_calls == 2 * 45);
+      for (unsigned j = 0; j < sweep_points; j++) {
+        CHECK(fabsf(measured[0][j][0] - g_mock_s11[0]) < 1e-6f);
+        CHECK(fabsf(measured[1][j][1] - g_mock_s21[1]) < 1e-6f);
+      }
+    }
+    g_media_limit = -1;
+    open_import(FMT_S1P_FILE, "TEST.S1P");
+    CHECK(getFrequency(0) == 1000000u && sweep_points == 51);
+  }
+}
+
+static void test_cal_media_error_recovery(void) {
+  reset_host_state();
+  properties_t file = current_props;
+  file.magic = PROPERTIES_MAGIC;
+  file._frequency0 = 5000000u;
+  file._sweep_points = 51;
+  file.checksum = properties_checksum(&file);
+  const int failures[] = {0, 512, sizeof(file) - 1};
+  for (size_t i = 0; i < ARRAY_COUNT(failures); i++) {
+    reset_host_state();
+    frequency0 = 3000000u;
+    if (i == 1) CHECK(caldata_save(1) == 0);
+    frequency0 = 1111111u; // unsaved live change
+    update_frequencies();
+    props_mode |= DOMAIN_TIME;
+    sweep_mode |= SWEEP_ENABLE;
+    sd_load_bytes(&file, sizeof(file));
+    g_media_limit = failures[i];
+    g_inject_sample = true;
+    g_fault_eof = i == 2;
+    int writes = g_flash_writes;
+    open_import(FMT_CAL_FILE, "TEST.CAL");
+    CHECK(strstr(g_lcd_log, "Read err") && g_flash_writes == writes && g_sd_write_calls == 0);
+    CHECK((props_mode & DOMAIN_TIME) && (sweep_mode & SWEEP_ENABLE));
+    if (i == 0) {
+      CHECK(frequency0 == 1111111u && g_sweep_sample_calls == 0);
+    } else {
+      CHECK(g_sweep_sample_calls == 2 * sweep_points && p_sweep == sweep_points && g_fft_calls == 2);
+      if (i == 1) {
+        CHECK(strstr(g_lcd_log, "slot restored") && lastsaveid == 1);
+        CHECK(getFrequency(0) == 3000000u && sweep_points == 21);
+      } else {
+        CHECK(strstr(g_lcd_log, "uncalibrated") && lastsaveid == NO_SAVE_SLOT);
+        CHECK(getFrequency(0) == 50000u && !(cal_status & CALSTAT_APPLY));
+      }
+    }
+    CHECK(getFrequency(0) == frequency0);
+    g_media_limit = -1;
+    open_import(FMT_CAL_FILE, "TEST.CAL");
+    CHECK(getFrequency(0) == 5000000u && sweep_points == 51);
+  }
+}
+
 static void test_syn27_line_readers_and_snp_validation(void) {
   FILINFO fno;
   memset(&fno, 0, sizeof(fno));
@@ -903,6 +1084,7 @@ static void test_syn27_line_readers_and_snp_validation(void) {
         reset_host_state();
         size_t len = build_snp_text(snp, sizeof(snp), 21, eols[e], tail != 0, s2p != 0, false);
         sd_load_bytes(snp, len);
+        fno.fsize = len;
         CHECK(load_snp(fs_file, &fno, s2p ? FMT_S2P_FILE : FMT_S1P_FILE) == NULL);
         CHECK(sweep_points == 21u);
         CHECK(frequency0 == 1000000u && frequency1 == 21000000u);
@@ -920,6 +1102,7 @@ static void test_syn27_line_readers_and_snp_validation(void) {
   measured[0][19][0] = 88.0f;
   size_t nl_len = build_snp_text(snp, sizeof(snp), 21, "\n", true, false, true);
   sd_load_bytes(snp, nl_len);
+  fno.fsize = nl_len;
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
   CHECK(sweep_points == 45u && frequency0 == 2000000u && frequency1 == 90000000u);
   CHECK(fabsf(measured[0][0][0] - 77.0f) < 1e-6f && fabsf(measured[0][19][0] - 88.0f) < 1e-6f);
@@ -930,6 +1113,7 @@ static void test_syn27_line_readers_and_snp_validation(void) {
     pos20 += (size_t)snprintf(snp + pos20, sizeof(snp) - pos20, "%u 0.1 -0.2\n", 1000000u + (uint32_t)i * 1000000u);
   pos20 += (size_t)snprintf(snp + pos20, sizeof(snp) - pos20, "21000000 0.5\n");
   sd_load_bytes(snp, pos20);
+  fno.fsize = pos20;
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) != NULL);
   CHECK(sweep_points == 45u);
   CHECK(fabsf(measured[0][0][0] - 77.0f) < 1e-6f && fabsf(measured[0][19][0] - 88.0f) < 1e-6f);
@@ -942,6 +1126,7 @@ static void test_syn27_line_readers_and_snp_validation(void) {
   for (int i = 0; i < 21; i++)
     dpos += (size_t)snprintf(snp + dpos, sizeof(snp) - dpos, "%u.0 0.25 -0.5\n", 1000000u + (uint32_t)i * 1000000u);
   sd_load_bytes(snp, dpos);
+  fno.fsize = dpos;
   CHECK(load_snp(fs_file, &fno, FMT_S1P_FILE) == NULL);
   CHECK(sweep_points == 21u && frequency0 == 1000000u && frequency1 == 21000000u);
   CHECK(fabsf(measured[0][0][0] - 0.25f) < 1e-5f);
@@ -1039,6 +1224,9 @@ int main(void) {
   test_syn25_sd_write_and_close_errors();
   test_syn29_digit_separator_isolation();
   test_syn26_cal_checksum_and_load_cal();
+  test_busy_import_and_first_read_error();
+  test_snp_media_error_recovery();
+  test_cal_media_error_recovery();
   test_touchstone_units();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();

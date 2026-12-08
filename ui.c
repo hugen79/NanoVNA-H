@@ -1567,6 +1567,7 @@ typedef struct {
   int8_t unit_digits; // -1 until an option line is read; headerless files use Hz
   freq_t start, stop, prev;
   uint32_t min_step, max_step;
+  FSIZE_t bytes;
 } snp_state_t;
 
 static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
@@ -1607,19 +1608,18 @@ static const char *snp_parse_line(char *line, uint8_t format, bool write_measure
   }
   if (st->count >= SWEEP_POINTS_MAX)
     return "Format err";
-  if (!write_measured) {
-    if (st->count == 0) {
-      st->start = freq;
-    } else {
-      if (freq <= st->prev)
-        return "Format err";
-      uint32_t delta = (uint32_t)(freq - st->prev);
-      if (st->count == 1 || delta < st->min_step) st->min_step = delta;
-      if (st->count == 1 || delta > st->max_step) st->max_step = delta;
-    }
-    st->prev = freq;
-    st->stop = freq;
+  if (st->count == 0) {
+    st->start = freq;
   } else {
+    if (freq <= st->prev)
+      return "Format err";
+    uint32_t delta = (uint32_t)(freq - st->prev);
+    if (st->count == 1 || delta < st->min_step) st->min_step = delta;
+    if (st->count == 1 || delta > st->max_step) st->max_step = delta;
+  }
+  st->prev = freq;
+  st->stop = freq;
+  if (write_measured) {
     if (st->count == 0)
       invalidate_sweep_capture();
     measured[0][st->count][0] = my_atof(args[1]);
@@ -1648,7 +1648,9 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
   bool comment = false;
   st->count = 0;
   st->unit_digits = -1;
+  st->bytes = 0;
   while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
+    st->bytes += size;
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
       if (c == '\r' || c == '\n') {                                        // CR, LF, or CRLF
@@ -1671,28 +1673,32 @@ static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, 
     err = snp_parse_line(line, format, write_measured, st);
     if (err) return err;
   }
+  if (st->count < SWEEP_POINTS_MIN)
+    return "Format err";
+  uint32_t avg_step = (st->stop - st->start) / (st->count - 1);
+  uint32_t tol = avg_step / 100U;
+  if (tol < 2U) tol = 2U;
+  if (st->max_step - st->min_step > tol)
+    return "Format err";
   return NULL;
 }
 
+// Private loader result consumed by browser_run_file_io after f_close.
+static const char partial_import[] = "Partial SD import";
+
 // Support S-parameters in RI form, referenced to 50 ohms.
 static FILE_LOAD_CALLBACK(load_snp) {
-  (void)fno;
   snp_state_t st = {0};
-  // Pass 1: validate file syntax, point count, monotonicity, and linear frequency grid without mutating measured[]
   const char *err = snp_stream_file(f, format, false, &st);
   if (err) return err;
-  if (st.count < SWEEP_POINTS_MIN)
-    return "Format err";
-  uint32_t avg_step = (uint32_t)((st.stop - st.start) / (st.count - 1));
-  uint32_t tol = avg_step / 100U;
-  if (tol < 2U) tol = 2U;
-  if ((st.max_step - st.min_step) > tol)
-    return "Format err";
+  if (st.bytes != fno->fsize) return "Read err";
+  uint16_t expected_points = st.count;
   // Pass 2: rewind and populate measured[]
   if (f_lseek(f, 0) != FR_OK)
     return "Read err";
   err = snp_stream_file(f, format, true, &st);
-  if (err) return err;
+  if (err || fno->fsize != st.bytes || expected_points != st.count)
+    return st.count ? partial_import : (err ? err : "Read err");
   pause_sweep();
   sweep_mode &= ~SWEEP_SCAN_GRID;
   current_props._electrical_delay[0] = 0.0f; // Reset delays
@@ -2017,12 +2023,16 @@ static FILE_LOAD_CALLBACK(load_cal) {
   // Pass 2: rewind and load into current_props
   if (f_lseek(f, 0) != FR_OK)
     return "Read err";
-  if (sd_read_full(f, &current_props, sizeof(current_props)) != FR_OK) {
-    current_props._sweep_points = clamp_sweep_points(current_props._sweep_points);
-    current_props._cal_sweep_points = clamp_sweep_points(current_props._cal_sweep_points);
-    cal_status = 0;
-    return "Read err";
+  for (size_t offset = 0; offset < sizeof(current_props); offset += sizeof(chunk)) {
+    size_t rem = sizeof(current_props) - offset;
+    UINT n = rem > sizeof(chunk) ? (UINT)sizeof(chunk) : (UINT)rem;
+    if (sd_read_full(f, chunk, n) != FR_OK)
+      return offset ? partial_import : "Read err";
+    memcpy((uint8_t *)&current_props + offset, chunk, n);
   }
+  // Reject a changed medium, including a file with a different stored CRC.
+  if (current_props.checksum != file_crc || properties_checksum(&current_props) != calc_crc)
+    return partial_import;
   sanitize_loaded_props();
   if (!cal_can_apply(cal_status))
     cal_status &= ~CALSTAT_APPLY;
@@ -4019,6 +4029,9 @@ static void ui_process_touch(void) {
 }
 
 void ui_process(void) {
+#ifdef __SD_FILE_BROWSER__
+  browser_show_import_retry();
+#endif
 //if (ui_mode >= UI_END) return; // for safe
   if (operation_requested&OP_LEVER)
     ui_process_lever();

@@ -122,6 +122,26 @@ static void transform_domain(uint16_t ch_mask);
 extern void lcd_setBrightness(uint16_t b);
 
 uint8_t sweep_mode = SWEEP_ENABLE;
+
+// Imports replace live arrays in-place. A USB callback which runs directly on
+// the console can yield; exclude it in both arrival orders throughout import.
+static volatile bool import_exclusive;
+static volatile bool direct_command_active;
+
+bool try_begin_import(void) {
+  osalSysLock();
+  bool available = !import_exclusive && !direct_command_active;
+  if (available) import_exclusive = true;
+  osalSysUnlock();
+  return available;
+}
+
+void end_import(void) {
+  osalSysLock();
+  import_exclusive = false;
+  osalSysUnlock();
+}
+
 static uint16_t pre_scan_sweep_points = POINTS_COUNT_DEFAULT;
 // current sweep point (used for continue sweep if user break)
 static uint16_t p_sweep = 0;
@@ -1118,13 +1138,31 @@ static void load_settings(void) {
 }
 #endif
 
-int load_properties(uint32_t id) {
-  int r = caldata_recall(id);
+static void apply_loaded_properties(void) {
   update_frequencies();
 #ifdef __VNA_MEASURE_MODULE__
   plot_set_measure_mode(current_props._measure);
 #endif
+}
+
+int load_properties(uint32_t id) {
+  int r = caldata_recall(id);
+  apply_loaded_properties();
   return r;
+}
+
+bool restore_after_cal_read_error(uint8_t display_domain) {
+  bool restored = lastsaveid < SAVEAREA_MAX && caldata_recall(lastsaveid) == 0 &&
+                  cal_sweep_points >= SWEEP_POINTS_MIN && cal_sweep_points <= SWEEP_POINTS_MAX;
+  if (!restored) {
+    memset(&current_props, 0, sizeof(current_props));
+    load_default_properties();
+    lastsaveid = NO_SAVE_SLOT;
+    sweep_mode &= ~SWEEP_SCAN_GRID;
+  }
+  props_mode = (props_mode & ~(DOMAIN_MODE | TD_FUNC | TD_WINDOW)) | display_domain;
+  apply_loaded_properties();
+  return restored;
 }
 
 #ifdef ENABLED_DUMP_COMMAND
@@ -1517,6 +1555,12 @@ touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
     reacquire_sweep();
   }
   return TOUCHSTONE_READY;
+}
+
+void remeasure_after_import_error(void) {
+  reacquire_sweep();
+  restore_domain_mode();
+  request_to_redraw(REDRAW_PLOT);
 }
 
 #define SCAN_MASK_OUT_FREQ       0b00000001
@@ -3424,21 +3468,27 @@ static void VNAShell_executeLine(char *line)
     if ((cmd_flag & CMD_RUN_IN_UI) && (sweep_mode & SWEEP_UI_MODE) &&
         (!(sweep_mode & SWEEP_UI_BUSY) || (cmd_flag & CMD_RUN_IN_UI_ANYTIME)))
       cmd_flag &= ~CMD_WAIT_MUTEX;
-    bool busy = (cmd_flag & CMD_WAIT_MUTEX) &&
+    bool busy = import_exclusive || ((cmd_flag & CMD_WAIT_MUTEX) &&
                 ((sweep_mode & SWEEP_UI_BUSY) ||
                  ((sweep_mode & SWEEP_UI_MODE) &&
-                  (!(cmd_flag & CMD_WAIT_FOR_UI) || (sweep_mode & SWEEP_REMOTE_MODAL))));
+                  (!(cmd_flag & CMD_WAIT_FOR_UI) || (sweep_mode & SWEEP_REMOTE_MODAL)))));
     if (!busy && (cmd_flag & CMD_BREAK_SWEEP))
       operation_requested |= OP_CONSOLE;
     if (!busy && (cmd_flag & CMD_WAIT_MUTEX)) {
       shell_function = scp->sc_function;
       busy = osalThreadEnqueueTimeoutS(&shell_thread, TIME_INFINITE) != MSG_OK;
+    } else if (!busy) {
+      direct_command_active = true;
     }
     osalSysUnlock();
     if (busy)
       shell_printf("err: busy" VNA_SHELL_NEWLINE_STR);
-    else if (!(cmd_flag & CMD_WAIT_MUTEX))
+    else if (!(cmd_flag & CMD_WAIT_MUTEX)) {
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
+      osalSysLock();
+      direct_command_active = false;
+      osalSysUnlock();
+    }
 //  DEBUG_LOG(10, "ok");
   } else if (shell_nargs > 0 && shell_nargs <= ARRAY_COUNT(shell_args) && *shell_args[0]) // unknown command (not empty), ignore <CR>
     shell_printf("%s?" VNA_SHELL_NEWLINE_STR, shell_args[0]);
