@@ -1202,7 +1202,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_scale_keyboard_acb) {
 //
 static UI_FUNCTION_CALLBACK(menu_auto_scale_cb) {
   (void)data;
-  if (current_trace == TRACE_INVALID) return;
+  if (current_trace == TRACE_INVALID || sweep_capture_unavailable()) return;
   int type = trace[current_trace].type;
   get_value_cb_t c = trace_info_list[type].get_value_cb;          // Get callback for value calculation
   if (c == NULL) return;                                          // No callback, skip                                                   // No callback, skip
@@ -1271,7 +1271,7 @@ static UI_FUNCTION_CALLBACK(menu_marker_op_cb) {
     }
     break;
   case UI_MARKER_EDELAY:
-    if (current_trace != TRACE_INVALID) {
+    if (current_trace != TRACE_INVALID && !sweep_capture_unavailable()) {
       int ch = trace[current_trace].channel;
       float (*array)[2] = measured[ch];
       int index = markers[active_marker].index;
@@ -2205,8 +2205,8 @@ static void ui_save_file(char *name, uint8_t format) {
     uint8_t channels = format == FMT_S1P_FILE ? SWEEP_CH0_MEASURE : SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
     capture = prepare_touchstone_export(channels);
   }
-  const char *message = "Scan lacks channel";
-  if (capture != TOUCHSTONE_MISSING_CHANNEL) {
+  const char *message = capture == TOUCHSTONE_UNAVAILABLE ? TRACE_UNAVAILABLE : "Scan lacks channel";
+  if (capture == TOUCHSTONE_READY || capture == TOUCHSTONE_RESTORE_TIME) {
     FRESULT res = ui_create_file(fs_filename);
     if (res == FR_OK) {
       res = save(fs_file, format);
@@ -3898,6 +3898,7 @@ static void lever_edelay(uint16_t status) {
 }
 
 static bool touch_pickup_marker(int touch_x, int touch_y) {
+  if (sweep_capture_unavailable()) return false;
   touch_x -= OFFSETX;
   touch_y -= OFFSETY;
   int i = MARKER_INVALID, mt, m, t;

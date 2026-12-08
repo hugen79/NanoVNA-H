@@ -383,7 +383,9 @@ bool restore_after_cal_read_error(uint8_t display_domain);
 bool try_begin_measurement_io(void);
 void end_measurement_io(void);
 bool sweep_capture_is_frozen(void);
-void remeasure_import_grid(bool frozen);
+bool remeasure_import_grid(bool frozen);
+bool sweep_capture_unavailable(void);
+#define TRACE_UNAVAILABLE "Trace unavailable"
 
 #ifdef __USE_BACKUP__
 void update_backup_data(void);
@@ -1488,10 +1490,10 @@ uint32_t properties_checksum(const properties_t *src);
 typedef enum {
   TOUCHSTONE_READY,
   TOUCHSTONE_RESTORE_TIME,
-  TOUCHSTONE_MISSING_CHANNEL
+  TOUCHSTONE_MISSING_CHANNEL,
+  TOUCHSTONE_UNAVAILABLE
 } touchstone_capture_t;
 touchstone_capture_t prepare_touchstone_export(uint8_t required_channels);
-void reacquire_sweep(void);
 void invalidate_sweep_capture(void);
 void restore_domain_mode(void);
 void mark_imported_sweep(void);

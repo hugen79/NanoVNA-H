@@ -898,7 +898,7 @@ void toogleStoredTrace(int t) {
     request_to_redraw(REDRAW_AREA);
     return;
   }
-  if (current_trace == TRACE_INVALID) return;
+  if (current_trace == TRACE_INVALID || sweep_capture_unavailable()) return;
   stored_traces_points[t] = sweep_points;
   memcpy(trace_index[TRACES_MAX + t], trace_index[current_trace], sizeof(trace_index[0]));
   enabled_store_trace|= mask;
@@ -1007,7 +1007,7 @@ static bool _lesser(int x, int y) { return x < y; }
 void marker_search(void) {
   int i, value;
   int found = 0;
-  if (current_trace == TRACE_INVALID || active_marker == MARKER_INVALID)
+  if (current_trace == TRACE_INVALID || active_marker == MARKER_INVALID || sweep_capture_unavailable())
       return;
   // Select search index table
   index_t *index = trace_index[current_trace];
@@ -1025,7 +1025,7 @@ void marker_search(void) {
 void marker_search_dir(int16_t from, int16_t dir) {
   int i, value;
   int found = -1;
-  if (current_trace == TRACE_INVALID || active_marker == MARKER_INVALID)
+  if (current_trace == TRACE_INVALID || active_marker == MARKER_INVALID || sweep_capture_unavailable())
     return;
   // Select search index table
   index_t *index = trace_index[current_trace];
@@ -1785,23 +1785,32 @@ void draw_all(void) {
   if (redraw_request & REDRAW_BACKUP)
     update_backup_data();
 #endif
-  if (redraw_request & REDRAW_PLOT) plot_into_index();
+  bool unavailable = sweep_capture_unavailable();
+  if ((redraw_request & REDRAW_PLOT) && !unavailable) plot_into_index();
   if (area_width == 0) {redraw_request = 0; return;}
   if (redraw_request & REDRAW_CLRSCR) {
     lcd_set_background(LCD_BG_COLOR);
     lcd_clear_screen();
-}
-  if (redraw_request & REDRAW_AREA)
-    force_set_markmap();
-  else {
-    if (redraw_request & REDRAW_MARKER) markmap_all_markers();
-    if (redraw_request & REDRAW_REFERENCE) markmap_all_refpos();
+  }
+  const uint16_t cells = REDRAW_CELLS | REDRAW_MARKER | REDRAW_GRID_VALUE | REDRAW_REFERENCE | REDRAW_AREA;
+  if (unavailable) {
+    if (redraw_request & (cells | REDRAW_PLOT)) {
+      lcd_set_colors(LCD_FG_COLOR, LCD_BG_COLOR);
+      lcd_fill(OFFSETX, OFFSETY, area_width, area_height);
+      lcd_printf(OFFSETX + CELLOFFSETX, OFFSETY + FONT_STR_HEIGHT, "%s", TRACE_UNAVAILABLE);
+    }
+  } else {
+    if (redraw_request & REDRAW_AREA)
+      force_set_markmap();
+    else {
+      if (redraw_request & REDRAW_MARKER) markmap_all_markers();
+      if (redraw_request & REDRAW_REFERENCE) markmap_all_refpos();
 #ifdef __USE_GRID_VALUES__
-    if (redraw_request & REDRAW_GRID_VALUE) markmap_grid_values();
+      if (redraw_request & REDRAW_GRID_VALUE) markmap_grid_values();
 #endif
-}
-  if (redraw_request & (REDRAW_CELLS | REDRAW_MARKER | REDRAW_GRID_VALUE | REDRAW_REFERENCE | REDRAW_AREA))
-    draw_all_cells();
+    }
+    if (redraw_request & cells) draw_all_cells();
+  }
   if (redraw_request & REDRAW_FREQUENCY)
     draw_frequencies();
   if (redraw_request & REDRAW_CAL_STATUS)

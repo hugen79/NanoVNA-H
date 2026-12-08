@@ -133,7 +133,11 @@ static bool browser_run_file_io(int sel, FILINFO *fno, const char **error_out, c
                    ? "Read err: slot restored" : "Read err: uncalibrated";
     }
   }
-  if (partial || cal_loaded) remeasure_import_grid(frozen);
+  if ((partial || cal_loaded) && !remeasure_import_grid(frozen)) {
+    if (!cal_file) *error_out = "Read err";
+    else if (!*error_out) *error_out = "CAL loaded";
+    *detail_out = *detail_out == fno->fname ? TRACE_UNAVAILABLE : "Close err. No trace";
+  }
   return true;
 }
 

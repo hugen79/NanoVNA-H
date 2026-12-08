@@ -64,6 +64,10 @@ static inline void osalThreadQueueObjectInit(threads_queue_t *tqp) { (void)tqp; 
 
 extern void host_wfi_hook(void);
 #define __WFI() host_wfi_hook()
+static inline void chThdSleep(systime_t ticks) {
+  host_systime += ticks;
+  host_wfi_hook();
+}
 #define __STATIC_INLINE static inline
 
 static inline uint32_t __ROR(uint32_t op1, uint32_t op2) {

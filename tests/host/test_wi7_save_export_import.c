@@ -384,6 +384,9 @@ static float g_mock_s11[2] = {0.25f, -0.5f};
 static float g_mock_s21[2] = {0.125f, 0.375f};
 static uint8_t g_current_chan = 0;
 static int g_sweep_sample_calls = 0;
+static int g_stall_after_samples = -1;
+static unsigned g_stall_wakes;
+static bool g_deliver_dma;
 static int g_fft_calls = 0;
 
 void palSetPadMode(GPIO_TypeDef *p, int b, uint32_t m) { (void)p; (void)b; (void)m; }
@@ -442,6 +445,16 @@ void host_wfi_hook(void) {
   if (wait_count) {
     CHECK(!g_import_file_open);
     if (g_browser_fixture) CHECK(measurement_io_active);
+    if (g_stall_after_samples >= 0 && g_sweep_sample_calls >= g_stall_after_samples) {
+      CHECK(++g_stall_wakes < 2000); // catch a return to an unbounded WFI
+      return;
+    }
+    if (g_deliver_dma) {
+      // One real DMA interrupt per half-buffer, including callbacks before
+      // the synthesizer settling interval expires and all accumulation frames.
+      i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+      if (wait_count != 0) return;
+    }
     if (g_inject_sample) {
       g_sweep_sample_calls++;
       const float *src = (g_current_chan == 0) ? g_mock_s11 : g_mock_s21;
@@ -477,7 +490,9 @@ static void reset_host_state(void) {
   sweep_mode = 0;
   keyboard_temp = 0;
   ui_mode = UI_NORMAL;
-  g_inject_sample = false;
+  g_inject_sample = g_deliver_dma = false;
+  g_stall_after_samples = -1;
+  g_stall_wakes = 0;
   g_sweep_sample_calls = 0;
   g_fft_calls = 0;
   reset_dsp_accumerator();
@@ -1128,6 +1143,120 @@ static void test_frozen_grid_after_partial_snp(void) {
   }
 }
 
+static void run_queued_command(char *line) {
+  reset_shell();
+  VNAShell_executeLine(line);
+  CHECK(shell_function != NULL);
+  thread1_loop_step();
+  CHECK(shell_function == NULL);
+}
+
+static void test_stalled_import_acquisition(void) {
+  for (int fault = 0; fault < 3; fault++) {
+    bool cal_file = fault != 0;
+    bool partial_cal = fault == 2;
+    reset_host_state();
+    set_area_size(AREA_WIDTH_NORMAL, AREA_HEIGHT_NORMAL);
+    g_inject_sample = true;
+    props_mode |= DOMAIN_TIME;
+    if (cal_file) {
+      properties_t file = current_props;
+      file.magic = PROPERTIES_MAGIC;
+      file._frequency0 = 4000000;
+      file._sweep_points = 45;
+      file.checksum = properties_checksum(&file);
+      sd_load_bytes(&file, sizeof(file));
+      if (partial_cal) g_media_limit = 512;
+      sweep_mode |= SWEEP_ENABLE;
+    } else {
+      char *one_point[] = {"8000000", "8000000", "1", "7"};
+      cmd_scan(4, one_point);
+      char file[4096];
+      size_t len = build_snp_text(file, sizeof(file), 51, "\n", true, false, false);
+      sd_load_bytes(file, len);
+      g_media_limit = 256; // first rows have overwritten the paused capture
+    }
+    g_sweep_sample_calls = 0;
+    g_stall_after_samples = cal_file ? 7 : 0; // CH1 mid-grid, or the first wait
+    g_deliver_dma = true;
+    config._bandwidth = cal_file ? 0 : 511; // all 513 frames must fit when DMA returns
+    systime_t start = host_systime = UINT32_MAX - MS2ST(1);
+    int writes = g_flash_writes;
+    open_import(cal_file ? FMT_CAL_FILE : FMT_S1P_FILE, cal_file ? "NEW.CAL" : "BAD.S1P");
+    systime_t elapsed = host_systime - start;
+    CHECK(elapsed >= MS2ST(20) && elapsed < MS2ST(200));
+    if (!cal_file) CHECK(elapsed >= DELAY_SWEEP_START + 513 * DSP_BUFFER_TICKS + MS2ST(20));
+    CHECK(g_stall_wakes > 0 && g_sweep_sample_calls == g_stall_after_samples);
+    CHECK(sweep_capture_unavailable() && p_sweep == 0 && wait_count == 0);
+    if (partial_cal) {
+      CHECK(getFrequency(0) == 50000 && sweep_points == POINTS_COUNT_DEFAULT && lastsaveid == NO_SAVE_SLOT);
+      CHECK(strstr(g_lcd_log, "uncalibrated"));
+    } else {
+      CHECK(getFrequency(0) == (cal_file ? 4000000u : 8000000u));
+      CHECK(sweep_points == (cal_file ? 45 : 1));
+    }
+    CHECK(!!(sweep_mode & SWEEP_ENABLE) == cal_file);
+    CHECK(strstr(g_lcd_log, TRACE_UNAVAILABLE) && !strstr(g_lcd_log, "remeasured"));
+
+    // No DMA while unavailable. Run the normal loop for each queued command.
+    // It must still process input and return no sample bytes, including scan_bin.
+    unsigned waits = g_stall_wakes;
+    char queries[][48] = {"data 0", "data 1", "scan 1000000 3000000 21 7", "scan_bin 1000000 3000000 21 7", "dump"};
+    reset_lcd_capture();
+    request_to_redraw(REDRAW_PLOT | REDRAW_AREA);
+    trace_index[0][0].x = 123;
+    for (unsigned i = 0; i < ARRAY_COUNT(queries); i++) {
+      operation_requested = OP_CONSOLE;
+      run_queued_command(queries[i]);
+      CHECK(strcmp(g_shell_out, TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR) == 0);
+      CHECK(operation_requested == OP_NONE && g_stall_wakes == waits);
+    }
+    CHECK(strstr(g_lcd_log, TRACE_UNAVAILABLE) && trace_index[0][0].x == 123);
+    char cal_query[] = "data 2"; // coherent calibration properties remain readable
+    run_queued_command(cal_query);
+    CHECK(g_shell_out_len > 0 && !strstr(g_shell_out, TRACE_UNAVAILABLE));
+    unsigned char existing[] = "previous export";
+    sd_load_bytes(existing, sizeof(existing));
+    for (int format = FMT_S1P_FILE; format <= FMT_S2P_FILE; format++) {
+      reset_lcd_capture();
+      ui_save_file("existing", format);
+      CHECK(strcmp(g_msgbox_txt, TRACE_UNAVAILABLE) == 0);
+      CHECK(g_mounts == 0 && g_sd_write_calls == 0 && g_flash_writes == writes);
+      CHECK(g_sd_size == sizeof(existing) && !memcmp(g_sd_buf, existing, sizeof(existing)));
+    }
+    i2s_lld_serve_rx_interrupt(0); // No half/full transfer: still unavailable.
+    thread1_loop_step();
+    CHECK(g_stall_wakes == waits);
+    // A single callback followed by another stall gives one bounded retry.
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(sweep_capture_unavailable() && g_stall_wakes > waits && !measurement_io_active);
+    // Full DMA resumes. The paused one-point scan stays frozen in frequency
+    // domain, while the running CAL recovers its time-domain display.
+    g_stall_after_samples = -1;
+    // This fixture exercises the trace, independently of target-size marker bitmaps.
+    for (int m = 0; m < MARKERS_MAX; m++) markers[m].enabled = false;
+    g_sweep_sample_calls = 0;
+    g_mock_s11[0] = 0.625f;
+    g_mock_s21[1] = -0.5f;
+    i2s_lld_serve_rx_interrupt(STM32_DMA_ISR_HTIF);
+    thread1_loop_step();
+    CHECK(!sweep_capture_unavailable() && !measurement_io_active);
+    CHECK(g_sweep_sample_calls == 2 * sweep_points && p_sweep == sweep_points);
+    CHECK(!!(sweep_mode & SWEEP_ENABLE) == cal_file && g_flash_writes == writes);
+    if (cal_file) {
+      CHECK(g_fft_calls == 2 && measured[0][0][0] == 9.0f);
+      CHECK(!(capture_flags & CAPTURE_PENDING_DISPLAY));
+    } else {
+      CHECK(g_fft_calls == 0 && sweep_capture_is_frozen() && getFrequency(0) == 8000000u);
+      ui_save_file("restored", FMT_S2P_FILE);
+      g_sd_buf[g_sd_size] = '\0';
+      CHECK(strstr((char *)g_sd_buf, "8000000  0.625000000"));
+      CHECK(g_sweep_sample_calls == 2);
+    }
+  }
+}
+
 static void test_cal_media_error_recovery(void) {
   reset_host_state();
   properties_t file = current_props;
@@ -1357,6 +1486,7 @@ int main(void) {
   test_snp_media_error_recovery();
   test_frozen_grid_after_partial_snp();
   test_cal_media_error_recovery();
+  test_stalled_import_acquisition();
   test_touchstone_units();
   test_syn27_line_readers_and_snp_validation();
   test_syn43_no_format_string_injection();

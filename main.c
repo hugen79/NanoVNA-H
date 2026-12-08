@@ -165,6 +165,11 @@ static uint16_t p_sweep = 0;
 #define CAPTURE_PENDING_DISPLAY (1U << 2)
 #define CAPTURE_FROZEN          (1U << 3) // Preserve host scans and imported files on export.
 static uint8_t capture_flags;
+enum { RECOVERY_IDLE, RECOVERY_DISPLAY_GRID, RECOVERY_FROZEN_GRID };
+static volatile uint8_t recovery_grid;
+static volatile bool recovery_dma_ready;
+
+bool sweep_capture_unavailable(void) { return recovery_grid != RECOVERY_IDLE; }
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
@@ -316,12 +321,20 @@ static inline void thread1_loop_step(void)
 {
   uint16_t mask = get_sweep_mask();
   // A latency-sensitive command admitted during the previous UI pass has
-  // already requested a break. Do not start a fresh sweep or wait for an IRQ.
+  // already requested a break. Service it before another sweep or recovery.
   osalSysLock();
   bool break_for_console = shell_function && (shell_queued_flags & CMD_BREAK_SWEEP);
   osalSysUnlock();
   if (!break_for_console) {
-    if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
+    if (sweep_capture_unavailable()) {
+      // A real DMA callback permits one bounded retry, including paused grids.
+      if (recovery_dma_ready && try_begin_measurement_io()) {
+        remeasure_import_grid(recovery_grid == RECOVERY_FROZEN_GRID);
+        end_measurement_io();
+      } else {
+        chThdSleepMilliseconds(1);
+      }
+    } else if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
       if (sweep(true, mask))
         capture_flags |= CAPTURE_PENDING_DISPLAY;
       sweep_mode&=~SWEEP_ONCE;
@@ -431,6 +444,7 @@ void
 mark_imported_sweep(void)
 {
   // The S1P reader defines S21 as zero; the S2P reader supplies both channels.
+  recovery_grid = RECOVERY_IDLE;
   capture_flags = CAPTURE_FROZEN | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   p_sweep = sweep_points;
 }
@@ -438,6 +452,7 @@ mark_imported_sweep(void)
 void
 invalidate_sweep_capture(void)
 {
+  if (sweep_capture_unavailable()) recovery_grid = RECOVERY_DISPLAY_GRID;
   capture_flags = 0;
   p_sweep = 0;
 }
@@ -897,6 +912,12 @@ VNA_SHELL_FUNCTION(cmd_clearconfig)
                "Do reset manually to take effect. Then do touch cal and save." VNA_SHELL_NEWLINE_STR);
 }
 
+static bool shell_trace_unavailable(void) {
+  if (!sweep_capture_unavailable()) return false;
+  shell_printf(TRACE_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
+  return true;
+}
+
 VNA_SHELL_FUNCTION(cmd_data)
 {
   int i;
@@ -907,6 +928,7 @@ VNA_SHELL_FUNCTION(cmd_data)
   if (sel < 0 || sel >=7)
     goto usage;
 
+  if (sel < 2 && shell_trace_unavailable()) return;
   array = sel < 2 ? measured[sel] : cal_data[sel-2];
 
   for (i = 0; i < sweep_points; i++)
@@ -1230,9 +1252,13 @@ static uint16_t dsp_wait_reset = 0;
 static audio_sample_t rx_buffer[AUDIO_BUFFER_LEN * 2];
 
 void i2s_lld_serve_rx_interrupt(uint32_t flags) {
-//if ((flags & (STM32_DMA_ISR_TCIF|STM32_DMA_ISR_HTIF)) == 0) return;
+  if (!(flags & (STM32_DMA_ISR_TCIF | STM32_DMA_ISR_HTIF))) return;
   uint16_t wait = wait_count;
-  if (wait == 0 || (int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
+  if (wait == 0) {
+    if (sweep_capture_unavailable()) recovery_dma_ready = true;
+    return;
+  }
+  if ((int32_t)(chVTGetSystemTimeX() - ready_time) < 0) return;
   uint16_t count = AUDIO_BUFFER_LEN;
   audio_sample_t *p = (flags & STM32_DMA_ISR_TCIF) ? rx_buffer + AUDIO_BUFFER_LEN : rx_buffer; // Full or Half transfer complete
   if (wait >= dsp_wait_reset)           // At this moment in buffer exist noise data, reset and wait next clean buffer
@@ -1260,6 +1286,27 @@ extern uint16_t timings[16];
   wait_count = cnt; \
 } while (0)
 #define DSP_WAIT         while (wait_count) {__WFI();}
+
+// A DMA half-buffer contains AUDIO_SAMPLES_COUNT stereo sample frames. Use
+// a scheduler alarm while recovering: bare WFI has no deadline on a tickless
+// target if the codec stops producing interrupts.
+#define DSP_BUFFER_TICKS ((CH_CFG_ST_FREQUENCY * AUDIO_SAMPLES_COUNT + AUDIO_ADC_FREQ - 1) / AUDIO_ADC_FREQ)
+#define SWEEP_BOUND_DSP (1U << 8)
+static bool wait_sweep_dsp(uint16_t mask) {
+  if (!(mask & SWEEP_BOUND_DSP)) {
+    DSP_WAIT;
+    return true;
+  }
+  systime_t deadline = ready_time + dsp_wait_reset * DSP_BUFFER_TICKS + MS2ST(20);
+  while (wait_count) {
+    if ((int32_t)(chVTGetSystemTimeX() - deadline) >= 0) {
+      wait_count = 0; // Ignore late buffers until the next DSP_START.
+      return false;
+    }
+    chThdSleep(DSP_BUFFER_TICKS);
+  }
+  return true;
+}
 
 #define SWEEP_APPLY_EDELAY_S11      (1<< 2)
 #define SWEEP_APPLY_EDELAY_S21      (1<< 3)
@@ -1357,7 +1404,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
       //================================================
       // Place some code thats need execute while delay
       //================================================
-      DSP_WAIT;
+      if (!wait_sweep_dsp(mask)) break;
       (*sample_func)(&data[0]);             // calculate reflection coefficient
       if (mask & SWEEP_APPLY_CALIBRATION)   // Apply calibration
         apply_CH0_error_term(data, c_data);
@@ -1372,7 +1419,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
       //================================================
       // Place some code thats need execute while delay
       //================================================
-      DSP_WAIT;
+      if (!wait_sweep_dsp(mask)) break;
       (*sample_func)(&data[2]);              // Measure transmission coefficient
       if (mask & SWEEP_APPLY_CALIBRATION)    // Apply calibration
         apply_CH1_error_term(data, c_data);
@@ -1422,6 +1469,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 #ifdef ENABLED_DUMP_COMMAND
 VNA_SHELL_FUNCTION(cmd_dump)
 {
+  if (shell_trace_unavailable()) return;
   int i, j;
   audio_sample_t dump[96*2];
   dump_buffer = dump;
@@ -1568,9 +1616,9 @@ static bool needInterpolate(freq_t start, freq_t stop, uint16_t points){
   return start != cal_frequency0 || stop != cal_frequency1 || points != cal_sweep_points;
 }
 
-void reacquire_sweep(void)
+static bool reacquire_sweep(uint16_t options)
 {
-  uint16_t mask = get_sweep_mask() | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+  uint16_t mask = options | get_sweep_mask() | SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
   // CALSTAT_INTERPOLATED describes the configured grid. A host scan can leave a
   // different active grid without changing those persistent calibration flags.
   if (sweep_mode & SWEEP_SCAN_GRID) {
@@ -1578,36 +1626,45 @@ void reacquire_sweep(void)
     if (needInterpolate(getFrequency(0), getFrequency(sweep_points - 1), sweep_points))
       mask |= SWEEP_USE_INTERPOLATION;
   }
-  sweep(false, mask);
+  return sweep(false, mask);
 }
 
 touchstone_capture_t prepare_touchstone_export(uint8_t required_channels)
 {
+  if (sweep_capture_unavailable()) return TOUCHSTONE_UNAVAILABLE;
   bool has_channels = (capture_flags & required_channels) == required_channels;
   if (capture_flags & CAPTURE_FROZEN)
     return has_channels ? TOUCHSTONE_READY : TOUCHSTONE_MISSING_CHANNEL;
   if ((props_mode & DOMAIN_MODE) == DOMAIN_TIME) {
-    reacquire_sweep();
+    reacquire_sweep(0);
     return TOUCHSTONE_RESTORE_TIME;
   }
   if (!has_channels)
-    reacquire_sweep();
+    reacquire_sweep(0);
   return TOUCHSTONE_READY;
 }
 
 bool sweep_capture_is_frozen(void) {
-  return (capture_flags & CAPTURE_FROZEN) != 0;
+  return (capture_flags & CAPTURE_FROZEN) != 0 || recovery_grid == RECOVERY_FROZEN_GRID;
 }
 
-void remeasure_import_grid(bool frozen) {
-  reacquire_sweep();
+bool remeasure_import_grid(bool frozen) {
+  if (!reacquire_sweep(SWEEP_BOUND_DSP)) {
+    recovery_dma_ready = false;
+    recovery_grid = frozen ? RECOVERY_FROZEN_GRID : RECOVERY_DISPLAY_GRID;
+    p_sweep = 0;
+    request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+    return false;
+  }
+  recovery_grid = RECOVERY_IDLE;
   // Host scans and Touchstone imports retain frequency samples even when the
   // time-display option is selected. Recreate the same exportable grid.
   if (frozen)
     capture_flags |= CAPTURE_FROZEN;
   else
     restore_domain_mode();
-  request_to_redraw(REDRAW_PLOT);
+  request_to_redraw(REDRAW_AREA | REDRAW_PLOT);
+  return true;
 }
 
 #define SCAN_MASK_OUT_FREQ       0b00000001
@@ -1620,6 +1677,7 @@ void remeasure_import_grid(bool frozen) {
 
 VNA_SHELL_FUNCTION(cmd_scan)
 {
+  if (shell_trace_unavailable()) return;
   freq_t start, stop;
   uint16_t points = sweep_points;
   if (argc < 2 || argc > 4) {
@@ -2129,7 +2187,7 @@ cal_collect(uint16_t type)
     [CAL_THRU] = {CALSTAT_THRU,  ~(           CALSTAT_ET|CALSTAT_APPLY), CAL_THRU,  1}, // Reset Et state
     [CAL_ISOLN]= {CALSTAT_ISOLN, ~(                      CALSTAT_APPLY), CAL_ISOLN, 1},
   };
-  if (type >= ARRAY_COUNT(calibration_set)) return;
+  if (type >= ARRAY_COUNT(calibration_set) || sweep_capture_unavailable()) return;
 
   restore_sweep_grid();
 
@@ -2786,6 +2844,7 @@ static struct {
 
 VNA_SHELL_FUNCTION(cmd_stat)
 {
+  if (shell_trace_unavailable()) return;
   int16_t *p = &rx_buffer[0];
   int32_t acc0, acc1;
   int32_t ave0, ave1;
