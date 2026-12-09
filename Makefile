@@ -72,10 +72,6 @@ endif
 # Build global options
 ##############################################################################
 
-ifeq ($(VERSION),)
-  VERSION="$(shell git describe --tags 2>/dev/null || echo unknown)"
-endif
-
 ##############################################################################
 # Architecture or project specific options
 #
@@ -251,9 +247,12 @@ CPPWARN = -Wall -Wextra -Wundef
 
 # List all user C define here, like -D_DEBUG=1
 ifeq ($(TARGET),F303)
- UDEFS = -DARM_MATH_CM4 -DVERSION=\"$(VERSION)\" -DNANOVNA_F303
+ UDEFS = -DARM_MATH_CM4 -DNANOVNA_F303
 else
- UDEFS = -DARM_MATH_CM0 -DVERSION=\"$(VERSION)\" 
+ UDEFS = -DARM_MATH_CM0
+endif
+ifneq ($(strip $(VERSION)),)
+ UDEFS += -DVERSION=\"$(VERSION)\"
 endif
 #Enable if use RTC and need auto select source LSE or LSI
 UDEFS+= -DVNA_AUTO_SELECT_RTC_SOURCE

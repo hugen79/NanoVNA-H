@@ -185,8 +185,9 @@ bool sweep_capture_unavailable(void) {
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
-#undef VERSION
+#ifndef VERSION
 #define VERSION "1.2.50"
+#endif
 
 // Version text, displayed in Config->Version menu, also send by info command
 const char *const info_about[]={
@@ -2977,10 +2978,6 @@ VNA_SHELL_FUNCTION(cmd_stat)
 //  extern int awd_count;
 //  shell_printf("awd: %d" VNA_SHELL_NEWLINE_STR, awd_count);
 }
-#endif
-
-#ifndef VERSION
-#define VERSION "unknown"
 #endif
 
 const char NANOVNA_VERSION[] = VERSION;

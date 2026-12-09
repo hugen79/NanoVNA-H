@@ -488,7 +488,7 @@ static void test_shell_stream_and_args_concurrency(void) {
   CHECK(g_preempt_seen_nonnull_stream == true);
   CHECK(g_stream_write_calls >= 1);
   CHECK(g_stream_read_calls >= 1);
-  CHECK(strstr(g_shell_out, "1.2.50") != NULL); // shell_thread "version" output was NOT suppressed
+  CHECK(strstr(g_shell_out, VERSION VNA_SHELL_NEWLINE_STR) != NULL);
   CHECK(shell_quiet_thread == NULL);
   CHECK(shell_stream == (BaseSequentialStream *)&SDU1);
 
@@ -517,7 +517,7 @@ static void test_shell_stream_and_args_concurrency(void) {
   CHECK(g_sd_busy_at_mount != 0 && g_sd_busy_at_open != 0 && g_sd_busy_at_read != 0 && g_sd_busy_at_close != 0);
   CHECK((sweep_mode & SWEEP_UI_BUSY) == 0);
   CHECK(current_props._power == 2u);
-  CHECK(strstr(g_shell_out, "1.2.50") != NULL);
+  CHECK(strstr(g_shell_out, VERSION VNA_SHELL_NEWLINE_STR) != NULL);
 
   // Defensive NULL shell_stream guards
   shell_stream = NULL;
