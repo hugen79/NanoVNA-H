@@ -17,12 +17,15 @@ NanoVNA-H4 `TARGET = F303`
 
 
 
-It is recommended to compile with gcc-arm-none-eabi 8, and exceptions may occur with other versions of the compiler.
-Please sync the CibiOS submodule before compiling.
+It is recommended to compile with `gcc-arm-none-eabi-8-2018-q4-major` (`gcc-arm-none-eabi` 8), as other compiler versions may produce oversized binaries or build errors.
+
+This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The pinned `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and fails to compile; it is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
 
 ```
-$ git submodule update --init --recursive
+$ 7z x ChibiOS.7z
 ```
+
+If `7z` is unavailable, `python3 -m py7zr x ChibiOS.7z` works as a fallback. If you keep the extracted `ChibiOS` directory elsewhere (or want out-of-tree build artifacts), pass `CHIBIOS=/path/to/ChibiOS` and `BUILDDIR=/path/to/build` to `make`.
 
 
 
@@ -43,13 +46,21 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 ```
 
 ```
-$ make
+$ 7z x ChibiOS.7z
+$ make TARGET=F072                    # NanoVNA-H  -> build/H.bin
+$ make clean && make TARGET=F303      # NanoVNA-H4 -> build/H4.bin (or pass BUILDDIR=build-f303 to keep both)
+```
+
+To run the host regression test suite:
+
+```
+$ ./tests/host/run.sh
 ```
 
 
@@ -129,29 +140,29 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#fetch-source-code)Fetch source code
 
-Fetch source and submodule.
+Extract the bundled ChibiOS archive after cloning (do not use `git submodule update`):
 
 ```
-$ git clone https://github.com/ttrftech/NanoVNA.git
-$ cd NanoVNA
-$ git submodule update --init --recursive
+$ 7z x ChibiOS.7z
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#build)Build
 
-Just make in the directory.
+Run `make` in the repository root (`TARGET=F072` for NanoVNA-H -> `build/H.bin`, `TARGET=F303` for NanoVNA-H4 -> `build/H4.bin`). Run `make clean` before switching `TARGET` (or pass a separate `BUILDDIR=...`):
 
 ```
-$ make
+$ make TARGET=F072
+# Clean before building a different target into the default build/ directory:
+$ make clean && make TARGET=F303
 
 ```
 
@@ -175,7 +186,7 @@ First, make device enter DFU mode by one of following methods.
 Then, flash firmware using dfu-util via USB.
 
 ```
-$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/ch.bin
+$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/H.bin   # or build/H4.bin for NanoVNA-H4
 
 ```
 
@@ -209,3 +220,9 @@ Hardware design material is disclosed to prevent bad quality clone. Please let m
 
 *   [@hugen79](https://github.com/hugen79)
 *   [@cho45](https://github.com/cho45)
+
+## Downloading an SD file over the shell
+
+After the command echo, `sd_read FILE` returns a four-byte little-endian file size followed by that many bytes. Accept the payload only if the next four bytes are the shell prompt (`ch> `, including the trailing space). On a read error the firmware pads from the failed block to the advertised length with zeros. A read or close failure places `err: read\r\n` before the prompt. Discard the entire payload on error or disconnect.
+
+Use `sd_read FILE checked` to stop a large transfer as soon as a media error occurs. The H4 also requires checked mode for exFAT files larger than 4,294,967,295 bytes. The legacy command returns `err: size` for these files. After the echo, read a two-byte little-endian length. For lengths 1 through 512, consume exactly that many data bytes and read the next length. A zero length terminates a successful transfer, including an empty file. A length of `0xffff` terminates a failed transfer and all earlier blocks must be discarded. Both terminal records are followed by the normal prompt. Match lengths at record boundaries so arbitrary file bytes, including prompt text, remain valid data. Both forms retain the shell's ASCII errors before the file opens, such as `err: busy`, `err: no card`, and `err: no file`.

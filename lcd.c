@@ -63,8 +63,8 @@
  #undef __USE_DISPLAY_DMA_RX__
 #endif
 
-// LCD display buffer
-pixel_t spi_buffer[SPI_BUFFER_SIZE];
+// LCD display buffer (must stay 4-byte aligned for uint32_t/float casts in plot.c and main.c even under -Os)
+pixel_t spi_buffer[SPI_BUFFER_SIZE] __attribute__((aligned(4)));
 // Default foreground & background colors
 pixel_t foreground_color = 0;
 pixel_t background_color = 0;
@@ -862,7 +862,7 @@ int lcd_printf(int x, int y, const char *fmt, ...) {
   // Performing the print operation using the common code.
   va_list ap;
   va_start(ap, fmt);
-  int retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
+  int retval = chvprintf_lcd((BaseSequentialStream *)(void *)&ps, fmt, ap);
   va_end(ap);
   // Return number of bytes that would have been written.
   return retval;
@@ -880,7 +880,7 @@ int lcd_printfV(int x, int y, const char *fmt, ...) {
   // Performing the print operation using the common code.
   va_list ap;
   va_start(ap, fmt);
-  int retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
+  int retval = chvprintf_lcd((BaseSequentialStream *)(void *)&ps, fmt, ap);
   va_end(ap);
   lcd_set_rotation(DISPLAY_ROTATION_0);
   // Return number of bytes that would have been written.

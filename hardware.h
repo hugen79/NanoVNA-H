@@ -86,6 +86,14 @@ void i2c_set_timings(uint32_t timings);
 bool i2c_transfer(uint8_t addr, const uint8_t *w, size_t wn);
 bool i2c_receive(uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn);
 
+// A failed write invalidates the RF chain until the sweep owner reinitializes
+// both devices. Skip the rest of a partially applied register sequence.
+extern volatile bool rf_i2c_failed;
+static inline void rf_i2c_write(uint8_t addr, const uint8_t *data, size_t size) {
+  if (!rf_i2c_failed && !i2c_transfer(addr, data, size))
+    rf_i2c_failed = true;
+}
+
 /*
  * rtc.c
  */
@@ -204,10 +212,10 @@ void initI2S(void *buffer, uint16_t count);
 // Properties save area before config
 #define SAVE_PROP_CONFIG_ADDR   (FLASH_START_ADDRESS + FLASH_TOTAL_SIZE - SAVE_FULL_AREA_SIZE)
 
-// Erase settings on page
-void flash_erase_pages(uint32_t page_address, uint32_t size);
-// Write data
-void flash_program_half_word_buffer(uint16_t* dst, uint16_t *data, uint16_t size);
+// Erase settings on page (returns 0 on success, non-zero on flash error)
+int flash_erase_pages(uint32_t page_address, uint32_t size);
+// Write data (returns 0 on success, non-zero on flash error)
+int flash_program_half_word_buffer(uint16_t* dst, uint16_t *data, uint16_t size);
 
 /*
  * gpio.c

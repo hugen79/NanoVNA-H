@@ -23,6 +23,7 @@
 #include "hal.h"
 #include "chprintf.h"
 #include <string.h>
+#include <float.h>
 #include "si5351.h"
 
 // Use size optimization (UI not need fast speed, better have smallest size)
@@ -270,6 +271,7 @@ static uint16_t btn_check(void) {
   // Detect only changed and pressed buttons
   uint16_t button_set = (last_button ^ cur_button) & cur_button;
   last_button_down_ticks = ticks;
+  last_button_repeat_ticks = ticks;
   last_button = cur_button;
 
   if (button_set & BUTTON_PUSH)
@@ -306,7 +308,7 @@ static uint16_t btn_wait_release(void) {
     }
 
     if (dt > BUTTON_DOWN_LONG_TICKS &&
-        ticks > last_button_repeat_ticks) {
+        (int32_t)(ticks - last_button_repeat_ticks) > 0) {
       uint16_t status = 0;
       if (cur_button & BUTTON_DOWN)
         status |= EVT_DOWN | EVT_REPEAT;
@@ -396,11 +398,19 @@ static void touch_prepare_sense(void) {
 }
 
 #ifdef __REMOTE_DESKTOP__
-static uint8_t touch_remote = REMOTE_NONE;
+static volatile uint8_t touch_remote = REMOTE_NONE;
 void remote_touch_set(uint16_t state, int16_t x, int16_t y) {
-  touch_remote = state;
-  if (x!=-1) last_touch_x = x;
-  if (y!=-1) last_touch_y = y;
+  osalSysLock();
+  if (state == REMOTE_RELEASE &&
+      (touch_remote == REMOTE_PRESS || touch_remote == REMOTE_TAP) &&
+      last_touch_status == 0) {
+    touch_remote = REMOTE_TAP;
+  } else {
+    touch_remote = (uint8_t)state;
+    if (x != -1) last_touch_x = x;
+    if (y != -1) last_touch_y = y;
+  }
+  osalSysUnlock();
   handle_touch_interrupt();
 }
 #endif
@@ -410,7 +420,10 @@ static void touch_start_watchdog(void) {
   touch_status_flag^=TOUCH_INTERRUPT_ENABLED;
   adc_start_analog_watchdog();
 #ifdef __REMOTE_DESKTOP__
-  touch_remote = REMOTE_NONE;
+  osalSysLock();
+  if (touch_remote == REMOTE_RELEASE)
+    touch_remote = REMOTE_NONE;
+  osalSysUnlock();
 #endif
 }
 
@@ -468,9 +481,23 @@ static int touch_check(void) {
       last_touch_y = y;
     }
 #ifdef __REMOTE_DESKTOP__
+    osalSysLock();
     touch_remote = REMOTE_NONE;
+    osalSysUnlock();
   } else {
-    stat = touch_remote == REMOTE_PRESS;
+    osalSysLock();
+    uint8_t remote = touch_remote;
+    if (remote == REMOTE_TAP) {
+      touch_remote = REMOTE_RELEASE;
+      stat = 1;
+    } else {
+      stat = (remote == REMOTE_PRESS);
+    }
+    osalSysUnlock();
+    // A queued config can wait until the UI actually consumes remote input.
+    // If this handler now needs another event, release the console for it.
+    if (remote != REMOTE_NONE && (sweep_mode & (SWEEP_UI_MODE | SWEEP_REMOTE_MODAL)) == SWEEP_UI_MODE)
+      shell_ui_claim(SWEEP_REMOTE_MODAL);
 #endif
   }
 
@@ -523,7 +550,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     ui_draw_button((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2, LCD_HEIGHT/2-40, MESSAGE_BOX_WIDTH, 60, &b);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 10;
     y = LCD_HEIGHT/2-40 + 5;
-    lcd_drawstring(x, y, header);
+    lcd_drawstring(x, y, "%s", header);
     request_to_redraw(REDRAW_AREA);
   }
   if (text) {  // Draw window
@@ -531,10 +558,16 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     lcd_fill((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2+3, LCD_HEIGHT/2-40+FONT_STR_HEIGHT+8, MESSAGE_BOX_WIDTH-6, 60-FONT_STR_HEIGHT-8-3);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 20;
     y = LCD_HEIGHT/2-40 + FONT_STR_HEIGHT + 8 + 14;
-    lcd_drawstring(x, y, text);
+    lcd_drawstring(x, y, "%s", text);
     request_to_redraw(REDRAW_AREA);
   }
 
+  if (delay) {
+    // This dialog completes on its timer, even if USB touch input is pending.
+    osalSysLock();
+    sweep_mode &= ~SWEEP_REMOTE_MODAL;
+    osalSysUnlock();
+  }
   do {
     chThdSleepMilliseconds(delay == 0 ? 50 : delay);
   } while (delay == 0 && btn_check() != EVT_BUTTON_SINGLE_CLICK && touch_check() != EVT_TOUCH_PRESSED);
@@ -730,8 +763,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_calop_acb) {
   }
   // TODO: Hack! reset button state
   last_button = 0;
-  cal_collect(data);
-  selection = c_list[data].next;
+  if (cal_collect(data))
+    selection = c_list[data].next;
+  else
+    ui_message_box("Calibration", ACQUISITION_UNAVAILABLE, 1000);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_cal_enh_acb) {
@@ -784,18 +819,27 @@ static UI_FUNCTION_ADV_CALLBACK(menu_cal_apply_acb) {
     b->icon = (cal_status&CALSTAT_APPLY) ? BUTTON_ICON_CHECK : BUTTON_ICON_NOCHECK;
     return;
   }
-  // toggle applying correction
-  cal_status ^= CALSTAT_APPLY;
+  // toggle applying correction (allow OFF always; allow ON only if valid completed cal)
+  if (cal_status & CALSTAT_APPLY)
+    cal_status &= ~CALSTAT_APPLY;
+  else if (cal_can_apply(cal_status)) {
+    cal_eterm_defaults();
+    cal_status |= CALSTAT_APPLY;
+  }
   request_to_redraw(REDRAW_CAL_STATUS);
+}
+
+static __attribute__((noinline)) void ui_set_slot_label(button_t *b, uint16_t data) {
+  const properties_t *p = get_properties(data);
+  if (p)
+    plot_printf(b->label, sizeof(b->label), "%.6F" S_Hz "\n%.6F" S_Hz, (float)p->_frequency0, (float)p->_frequency1);
+  else
+    b->p1.u = data;
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_recall_acb) {
   if (b){
-    const properties_t *p = get_properties(data);
-    if (p)
-      plot_printf(b->label, sizeof(b->label), "%.6F" S_Hz "\n%.6F" S_Hz, (float)p->_frequency0, (float)p->_frequency1);
-    else
-      b->p1.u = data;
+    ui_set_slot_label(b, data);
     if (lastsaveid == data) b->icon = BUTTON_ICON_CHECK;
     return;
   }
@@ -811,6 +855,10 @@ enum {
  MENU_CONFIG_LOAD,
 };
 
+static void ui_save_failed(void) {
+  ui_message_box("Error", "Save failed", 2000);
+}
+
 static UI_FUNCTION_CALLBACK(menu_config_cb) {
   switch (data) {
   case MENU_CONFIG_TOUCH_CAL:
@@ -823,7 +871,10 @@ static UI_FUNCTION_CALLBACK(menu_config_cb) {
       ui_show_version();
       break;
   case MENU_CONFIG_SAVE:
-      config_save();
+      if (config_save() != 0) {
+        ui_save_failed();
+        break;
+      }
       menu_move_back(true);
       return;
   case MENU_CONFIG_RESET:
@@ -850,17 +901,15 @@ static UI_FUNCTION_CALLBACK(menu_dfu_cb) {
 
 static UI_FUNCTION_ADV_CALLBACK(menu_save_acb) {
   if (b){
-    const properties_t *p = get_properties(data);
-    if (p)
-      plot_printf(b->label, sizeof(b->label), "%.6F" S_Hz "\n%.6F" S_Hz, (float)p->_frequency0, (float)p->_frequency1);
-    else
-      b->p1.u = data;
+    ui_set_slot_label(b, data);
     return;
   }
   if (caldata_save(data) == 0) {
     menu_move_back(true);
-    request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
+  } else {
+    ui_save_failed();
   }
+  request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_trace_acb) {
@@ -1056,7 +1105,7 @@ void apply_VNA_mode(uint16_t idx, vna_mode_ops operation) {
 #ifdef __FLIP_DISPLAY__
     case VNA_MODE_FLIP_DISPLAY:
       lcd_set_flip(VNA_MODE(VNA_MODE_FLIP_DISPLAY));
-      draw_all();
+      ui_redraw_after_flip();
     break;
 #endif
   }
@@ -1156,7 +1205,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_scale_keyboard_acb) {
 //
 static UI_FUNCTION_CALLBACK(menu_auto_scale_cb) {
   (void)data;
-  if (current_trace == TRACE_INVALID) return;
+  if (current_trace == TRACE_INVALID || sweep_capture_unavailable()) return;
   int type = trace[current_trace].type;
   get_value_cb_t c = trace_info_list[type].get_value_cb;          // Get callback for value calculation
   if (c == NULL) return;                                          // No callback, skip                                                   // No callback, skip
@@ -1225,7 +1274,7 @@ static UI_FUNCTION_CALLBACK(menu_marker_op_cb) {
     }
     break;
   case UI_MARKER_EDELAY:
-    if (current_trace != TRACE_INVALID) {
+    if (current_trace != TRACE_INVALID && !sweep_capture_unavailable()) {
       int ch = trace[current_trace].channel;
       float (*array)[2] = measured[ch];
       int index = markers[active_marker].index;
@@ -1255,7 +1304,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_marker_tracking_acb) {
 }
 
 #ifdef __VNA_MEASURE_MODULE__
-extern const menuitem_t *menu_measure_list[];
+extern const menuitem_t *const menu_measure_list[];
 static UI_FUNCTION_ADV_CALLBACK(menu_measure_acb) {
   if (b){
     b->icon = current_props._measure == data ? BUTTON_ICON_GROUP_CHECKED : BUTTON_ICON_GROUP;
@@ -1444,75 +1493,300 @@ static const char s2_file_header[] =
 static const char s2_file_param[] =
   "%u % f % f % f % f 0 0 0 0\r\n";
 
+static __attribute__((noinline)) FRESULT sd_write_full(FIL *f, const void *buf, UINT len) {
+  UINT bw = 0;
+  FRESULT res = f_write(f, buf, len, &bw);
+  if (res == FR_OK && bw != len)
+    return FR_DISK_ERR;
+  return res;
+}
+
+FRESULT sd_read_full(FIL *f, void *buf, UINT len) {
+  UINT br = 0;
+  FRESULT res = f_read(f, buf, len, &br);
+  if (res == FR_OK && br != len)
+    return FR_DISK_ERR;
+  return res;
+}
+
 static FILE_SAVE_CALLBACK(save_snp) {
   const char *s_file_format;
+  const char *header;
+  UINT header_len;
   char *buf_8 = (char *)spi_buffer;
   FRESULT res;
-  UINT size;
   // Write SxP file
   if (format == FMT_S1P_FILE){
     s_file_format = s1_file_param;
-    // write sxp header (not write NULL terminate at end)
-    res = f_write(f, s1_file_header, sizeof(s1_file_header)-1, &size);
+    header = s1_file_header;
+    header_len = sizeof(s1_file_header) - 1;
   } else {
     s_file_format = s2_file_param;
-    // Write s2p header (not write NULL terminate at end)
-    res = f_write(f, s2_file_header, sizeof(s2_file_header)-1, &size);
+    header = s2_file_header;
+    header_len = sizeof(s2_file_header) - 1;
   }
-  // Write all points data
+  res = sd_write_full(f, header, header_len);
+  // Write all points data using standard '.' decimal separator
   for (int i = 0; i < sweep_points && res == FR_OK; i++) {
-    size = plot_printf(buf_8, 128, s_file_format, getFrequency(i), measured[0][i][0], measured[0][i][1], measured[1][i][0], measured[1][i][1]);
-    res = f_write(f, buf_8, size, &size);
+    int len = plot_printf_dot(buf_8, 128, s_file_format, getFrequency(i),
+                              measured[0][i][0], measured[0][i][1],
+                              measured[1][i][0], measured[1][i][1]);
+    if (len <= 0 || len >= 128)
+      return FR_INT_ERR;
+    res = sd_write_full(f, buf_8, (UINT)len);
   }
   return res;
 }
 
-// Support only NanoVNA format: Hz S RI R 50
-static FILE_LOAD_CALLBACK(load_snp) {
-  (void)fno;
+// Read decimal digits in the declared unit without a float conversion. Digits
+// below one Hz may only be zero. The caller bounds the result for the target.
+static bool snp_scaled_integer(const char *s, int scale, uint32_t *out) {
+  uint32_t value = 0;
+  bool decimal = false, have_digit = false;
+  while (*s) {
+    if (*s == '.' && !decimal) {
+      decimal = true;
+      s++;
+      continue;
+    }
+    unsigned digit = (unsigned)(*s++ - '0');
+    if (digit > 9)
+      return false;
+    have_digit = true;
+    if (decimal && scale == 0) {
+      if (digit != 0) return false;
+      continue;
+    }
+    if (value > (FREQUENCY_MAX - digit) / 10U) return false;
+    value = value * 10U + digit;
+    if (decimal) scale--;
+  }
+  while (scale-- > 0) {
+    if (value > FREQUENCY_MAX / 10U) return false;
+    value *= 10U;
+  }
+  *out = value;
+  return have_digit;
+}
+
+// Touchstone RI fields are signed decimals with an optional base-ten exponent.
+static __attribute__((noinline)) bool snp_parse_ri(char *s, float *out) {
+  bool negative = *s == '-';
+  if (negative || *s == '+') s++;
+  // Strip leading zeroes and the decimal point in the writable line buffer.
+  char *digits = s, *end = digits;
+  int scale = 0;
+  bool decimal = false, have_digit = false;
+  for (;;) {
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit < 10) {
+      have_digit = true;
+      if (digit || end != digits) *end++ = *s;
+      if (decimal) scale--;
+    } else if (*s == '.' && !decimal) {
+      decimal = true;
+    } else break;
+    s++;
+  }
+  if (!have_digit) return false;
+  if (*s == 'e' || *s == 'E') {
+    s++;
+    bool inverse = *s == '-';
+    if (inverse || *s == '+') s++;
+    unsigned digit = (unsigned)(*s - '0');
+    if (digit >= 10) return false;
+    int exponent = 0;
+    do {
+      // Greater than the entire input line plus the binary32 exponent range.
+      if (exponent < 200) exponent = exponent * 10 + (int)digit;
+      digit = (unsigned)(*++s - '0');
+    } while (digit < 10);
+    scale += inverse ? -exponent : exponent;
+  }
+  if (*s) return false;
+  *end = 0;
+  int count = end - digits;
+  // Halfway between FLT_MAX and 2^128, the first decimal that rounds to
+  // infinity in binary32. Compare the original digits before rounding them.
+  if (count && (count + scale > 39 || (count + scale == 39 &&
+      strcmp(digits, "340282356779733661637539395458142568448") >= 0)))
+    return false;
+
+  if (count > 9) {
+    digits[9] = 0;
+    scale += count - 9;
+  }
+  float value = (float)my_atoui(digits);
+  float step = 10.0f, eight_decades = 1e8f;
+  if (scale < 0) {
+    scale = -scale;
+    step = 0.1f;
+    eight_decades = 1e-8f;
+  }
+  // Even the largest nine-digit mantissa rounds to zero at 10^-56.
+  if (scale > 56) scale = 56;
+  while (scale >= 8) { value *= eight_decades; scale -= 8; }
+  while (scale-- > 0) value *= step;
+  if (vna_isinff(value)) value = FLT_MAX; // The exact range check above passed.
+  *out = negative ? -value : value;
+  return true;
+}
+
+typedef struct {
+  uint16_t count;
+  int8_t unit_digits; // -1 until an option line is read; headerless files use Hz
+  freq_t start, stop;
+  FSIZE_t bytes;
+} snp_state_t;
+
+enum { SNP_CHUNK_SIZE = 256, SNP_LINE_SIZE = 128 };
+_Static_assert(sizeof(spi_buffer) >= SNP_CHUNK_SIZE + SNP_LINE_SIZE +
+               SWEEP_POINTS_MAX * sizeof(freq_t) + sizeof(FATFS) + sizeof(FIL),
+               "Touchstone grid overlaps FatFs workspace");
+
+static uint8_t *snp_grid_row(unsigned row) {
+  return (uint8_t *)spi_buffer + SNP_CHUNK_SIZE + SNP_LINE_SIZE + row * sizeof(freq_t);
+}
+
+static const char *snp_parse_line(char *line, uint8_t format, bool write_measured, snp_state_t *st) {
+  char *args[9];
+  if (strchr(line, '"')) return "Format err";
+  while (*line == ' ' || *line == '\t') line++;
+  if (*line == '#') {
+    int nargs = parse_line(line + 1, args, ARRAY_COUNT(args));
+    // The stored pair is S in real/imaginary form at a 50-ohm reference.
+    if (st->count || (nargs != 3 && nargs != 5) ||
+        !strcmpi(args[1], "S") || !strcmpi(args[2], "RI"))
+      return "Format err";
+    uint32_t reference;
+    if (nargs == 5 && (!strcmpi(args[3], "R") ||
+        !snp_scaled_integer(args[4], 0, &reference) || reference != 50))
+      return "Format err";
+    static const char *const units[] = {"Hz", "kHz", "MHz", "GHz"};
+    for (unsigned i = 0; i < ARRAY_COUNT(units); i++) {
+      if (strcmpi(args[0], units[i])) {
+        int8_t digits = (int8_t)(3 * i);
+        if (st->unit_digits >= 0 && st->unit_digits != digits) return "Format err";
+        st->unit_digits = digits;
+        return NULL;
+      }
+    }
+    return "Format err";
+  }
+  int nargs = parse_line(line, args, ARRAY_COUNT(args));
+  if (nargs == 0)
+    return NULL;
+  int req_args = (format == FMT_S2P_FILE) ? 5 : 3;
+  freq_t freq;
+  if ((nargs != req_args && !(format == FMT_S2P_FILE && (nargs == 7 || nargs == 9))) ||
+      !snp_scaled_integer(args[0], st->unit_digits < 0 ? 0 : st->unit_digits, &freq)
+      || freq < FREQUENCY_MIN)
+    return "Format err";
+  float sample[4] = {0};
+  for (int a = 1; a < nargs; a++) {
+    float ignored; // S12 and S22 are present in a full two-port row.
+    if (!snp_parse_ri(args[a], a < req_args ? &sample[a - 1] : &ignored))
+      return "Format err";
+  }
+  if (st->count >= SWEEP_POINTS_MAX)
+    return "Format err";
+  if (st->count && freq <= st->stop) return "Format err";
+  if (st->count == 0) st->start = freq;
+  st->stop = freq;
+  if (write_measured) {
+    freq_t validated;
+    memcpy(&validated, snp_grid_row(st->count), sizeof(validated));
+    if (freq != validated) return "Format err";
+    if (st->count == 0)
+      invalidate_sweep_capture();
+    memcpy(measured[0][st->count], sample, sizeof(measured[0][0]));
+    memcpy(measured[1][st->count], sample + 2, sizeof(measured[1][0]));
+  } else {
+    memcpy(snp_grid_row(st->count), &freq, sizeof(freq));
+  }
+  st->count++;
+  return NULL;
+}
+
+static const char *snp_stream_file(FIL *f, uint8_t format, bool write_measured, snp_state_t *st) {
   UINT size;
-  const int buffer_size = 256;
-  const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
+  FRESULT res;
+  const int buffer_size = SNP_CHUNK_SIZE;
+  const int line_size = SNP_LINE_SIZE;
+  char *buf_8 = (char *)spi_buffer;
   char *line  = buf_8 + buffer_size;
-  uint16_t j = 0, i, count = 0;
-  freq_t start = 0, stop = 0, freq;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
+  uint16_t j = 0, i;
+  const char *err;
+  bool comment = false;
+  st->count = 0;
+  st->unit_digits = -1;
+  st->bytes = 0;
+  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
+    st->bytes += size;
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
-      if (c == '\r') {                                                     // New line (Enter)
+      if (c == '\r' || c == '\n') {                                        // CR, LF, or CRLF
+        comment = false;
+        if (j == 0) continue;
         line[j] = 0; j = 0;
-        char *args[16];
-        int nargs = parse_line(line, args, 16);                            // Parse line to 16 args
-        if (nargs < 2 || args[0][0] == '#' || args[0][0] == '!') continue; // No data or comment or settings
-        freq = my_atoui(args[0]);                                          // Get frequency
-        if (count >= SWEEP_POINTS_MAX || freq > FREQUENCY_MAX) return "Format err";
-        if (count == 0) start = freq;                                      // For index 0 set as start
-        stop  = freq;                                                      // last set as stop
-        measured[0][count][0] = my_atof(args[1]);
-        measured[0][count][1] = my_atof(args[2]);                          // get S11 data
-        if (format == FMT_S2P_FILE && nargs >= 4) {
-          measured[1][count][0] = my_atof(args[3]);
-          measured[1][count][1] = my_atof(args[4]);                        // get S11 data
-        } else {
-          measured[1][count][0] = 0.0f;
-          measured[1][count][1] = 0.0f;                                    // get S11 data
-        }
-        count++;
+        err = snp_parse_line(line, format, write_measured, st);
+        if (err) return err;
       }
-      else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
+      else if (c == '!') comment = true;
+      else if (comment) continue;
+      else if (c < 0x20 && c != '\t') return "Format err";
+      else if (j < line_size - 1) line[j++] = (char)c;
+      else return "Format err";
     }
   }
-  if (count != 0) { // Points count not zero, so apply data to traces
-    pause_sweep();
-    current_props._electrical_delay[0] = 0.0f; // Reset delays
-    current_props._electrical_delay[1] = 0.0f; // Reset delays
-    current_props._sweep_points = count;
-    set_sweep_frequency(ST_START, start);
-    set_sweep_frequency(ST_STOP, stop);
-    request_to_redraw(REDRAW_PLOT);
+  if (res != FR_OK)
+    return "Read err";
+  if (j > 0) {
+    line[j] = 0;
+    err = snp_parse_line(line, format, write_measured, st);
+    if (err) return err;
   }
+  if (st->count < SWEEP_POINTS_MIN)
+    return "Format err";
+  if (!write_measured) {
+    unsigned steps = st->count - 1;
+    freq_t span = st->stop - st->start, delta = span / steps, rem = span % steps;
+    for (unsigned i = 1; i < steps; i++) {
+      freq_t stored;
+      memcpy(&stored, snp_grid_row(i), sizeof(stored));
+      freq_t nominal = st->start + delta * i + (steps / 2 + rem * i) / steps;
+      // Preserve the legacy one-Hz rounding tolerance, bounded per row.
+      if (stored + 1 < nominal || nominal + 1 < stored) return "Format err";
+    }
+  }
+  return NULL;
+}
+
+// Private loader result consumed by browser_run_file_io after f_close.
+static const char partial_import[] = "Partial SD import";
+
+// Support S-parameters in RI form, referenced to 50 ohms.
+static FILE_LOAD_CALLBACK(load_snp) {
+  snp_state_t st = {0};
+  const char *err = snp_stream_file(f, format, false, &st);
+  if (err) return err;
+  if (st.bytes != fno->fsize) return "Read err";
+  uint16_t expected_points = st.count;
+  // Pass 2: rewind and populate measured[]
+  if (f_lseek(f, 0) != FR_OK)
+    return "Read err";
+  err = snp_stream_file(f, format, true, &st);
+  if (err || fno->fsize != st.bytes || expected_points != st.count)
+    return st.count ? partial_import : (err ? err : "Read err");
+  pause_sweep();
+  sweep_mode &= ~SWEEP_SCAN_GRID;
+  current_props._electrical_delay[0] = 0.0f; // Reset delays
+  current_props._electrical_delay[1] = 0.0f; // Reset delays
+  current_props._sweep_points = st.count;
+  set_sweep_frequency(ST_START, st.start);
+  set_sweep_frequency(ST_STOP, st.stop);
+  mark_imported_sweep();
+  request_to_redraw(REDRAW_PLOT);
   return NULL;
 }
 
@@ -1568,14 +1842,13 @@ static const uint8_t bmp_header_v4[BMP_H1_SIZE + BMP_V4_SIZE] = {
 // Save bitmap file (use v4 format allow set RGB mask)
 static FILE_SAVE_CALLBACK(save_bmp) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
-  FRESULT res = f_write(f, bmp_header_v4, sizeof(bmp_header_v4), &size); // Write header struct
+  FRESULT res = sd_write_full(f, bmp_header_v4, sizeof(bmp_header_v4)); // Write header struct
   lcd_set_background(LCD_SWEEP_LINE_COLOR);
   for (int y = LCD_HEIGHT-1; y >= 0 && res == FR_OK; y--) {
     lcd_read_memory(0, y, LCD_WIDTH, 1, buf_16);
     swap_bytes(buf_16, LCD_WIDTH);
-    res = f_write(f, buf_16, LCD_WIDTH*sizeof(uint16_t), &size);
+    res = sd_write_full(f, buf_16, LCD_WIDTH*sizeof(uint16_t));
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
   }
   return res;
@@ -1583,16 +1856,16 @@ static FILE_SAVE_CALLBACK(save_bmp) {
 
 static FILE_LOAD_CALLBACK(load_bmp) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer; // prepare buffer
-  FRESULT res = f_read(f, (void *)buf_16, sizeof(bmp_header_v4), &size); // read header
+  FRESULT res = sd_read_full(f, (void *)buf_16, sizeof(bmp_header_v4)); // read header
   if (res != FR_OK || buf_16[9] != LCD_WIDTH || buf_16[11] != LCD_HEIGHT || buf_16[14] != 16) return "Format err";
   for (int y = LCD_HEIGHT-1; y >=0 && res == FR_OK; y--) {
-    res = f_read(f, (void *)buf_16, LCD_WIDTH * sizeof(uint16_t), &size);
+    res = sd_read_full(f, (void *)buf_16, LCD_WIDTH * sizeof(uint16_t));
+    if (res != FR_OK) return "Format err";
     swap_bytes(buf_16, LCD_WIDTH);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 
@@ -1677,10 +1950,9 @@ static const uint8_t tif_header[] = {
 
 static FILE_SAVE_CALLBACK(save_tiff) {
   (void)format;
-  UINT size;
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
   char *buf_8;
-  FRESULT res = f_write(f, tif_header, sizeof(tif_header), &size); // Write header struct
+  FRESULT res = sd_write_full(f, tif_header, sizeof(tif_header)); // Write header struct
   lcd_set_background(LCD_SWEEP_LINE_COLOR);
   for (int y = 0; y < LCD_HEIGHT && res == FR_OK; y++) {
     // Use 128 bytes offset for RGB888 data
@@ -1695,8 +1967,8 @@ static FILE_SAVE_CALLBACK(save_tiff) {
       buf_8[3*x + 1] = (color>>3) & 0xFC;// if (buf_8[3*x + 1] < 0) buf_8[3*x + 1]+= 3;
       buf_8[3*x + 2] = (color<<3) & 0xF8;// if (buf_8[3*x + 2] < 0) buf_8[3*x + 2]+= 7;
   }
-    size = packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
-    res = f_write(f, buf_16, size, &size);
+    UINT row_size = (UINT)packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
+    res = sd_write_full(f, buf_16, row_size);
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
 }
   return res;
@@ -1704,10 +1976,9 @@ static FILE_SAVE_CALLBACK(save_tiff) {
 
 static FILE_LOAD_CALLBACK(load_tiff) {
   (void)format;
-  UINT size;
   uint8_t *buf_8 = (uint8_t *)spi_buffer; // prepare buffer
   uint16_t *buf_16 = (uint16_t *)spi_buffer;
-  FRESULT res = f_read(f, (void *)buf_16, sizeof(tif_header), &size); // read header
+  FRESULT res = sd_read_full(f, (void *)buf_16, sizeof(tif_header)); // read header
   // Quick check for valid (not parse TIFF, use hardcoded values, for less code size)
   // Check header id, width, height, compression (pass only self saved images)
   if (res != FR_OK ||
@@ -1718,20 +1989,28 @@ static FILE_LOAD_CALLBACK(load_tiff) {
   for (int y = 0; y < LCD_HEIGHT && res == FR_OK; y++) {
     // Unpack RLE compression sequence
     for (int x = 0; x < LCD_WIDTH * 3;) {
-      int8_t data[2]; res = f_read(f, data, 2, &size);  // Read count and value
+      int8_t data[2]; res = sd_read_full(f, data, 2);  // Read count and value
+      if (res != FR_OK) return "Format err";
       int count = data[0];                                    // count
       buf_8[x++] = data[1];                                   // copy first value
       if (count > 0) {                                        // if count > 0 need read additional values
-        res = f_read(f, &buf_8[x], count, &size);
+        if (x + count > LCD_WIDTH * 3) return "Format err";
+        res = sd_read_full(f, &buf_8[x], (UINT)count);
+        if (res != FR_OK) return "Format err";
         x+= count;
-      } else while (count++ < 0) buf_8[x++] = data[1];        // if count < 0 need repeat value -count times
+      } else {
+        while (count++ < 0) {
+          if (x >= LCD_WIDTH * 3) return "Format err";
+          buf_8[x++] = data[1];        // if count < 0 need repeat value -count times
+        }
+      }
     }
     // Convert from RGB888 to RGB565 and copy to screen
     for (int x = 0; x < LCD_WIDTH; x++)
       buf_16[x] = RGB565(buf_8[3 * x + 0], buf_8[3 * x + 1], buf_8[3 * x + 2]);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT,  fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 #endif
@@ -1741,23 +2020,109 @@ static FILE_LOAD_CALLBACK(load_tiff) {
 //=====================================================================================================
 static FILE_SAVE_CALLBACK(save_cal) {
   (void)format;
-  UINT size;
-  const char *src = (char*)&current_props;
-  const uint32_t total = sizeof(current_props);
-  return f_write(f, src, total, &size);
+  restore_sweep_grid();
+  current_props.magic = PROPERTIES_MAGIC;
+  current_props.checksum = properties_checksum(&current_props);
+  return sd_write_full(f, &current_props, sizeof(current_props));
 }
+
+static void sanitize_loaded_props(void) {
+  if (current_props._current_trace < TRACE_INVALID || current_props._current_trace >= TRACES_MAX)
+    current_props._current_trace = TRACE_INVALID;
+  if (current_props._active_marker < MARKER_INVALID || current_props._active_marker >= MARKERS_MAX)
+    current_props._active_marker = MARKER_INVALID;
+  if (current_props._previous_marker < MARKER_INVALID || current_props._previous_marker >= MARKERS_MAX)
+    current_props._previous_marker = MARKER_INVALID;
+  if (current_props._measure >= MEASURE_END)
+    current_props._measure = MEASURE_NONE;
+  for (int t = 0; t < TRACES_MAX; t++) {
+    if (current_props._trace[t].type >= MAX_TRACE_TYPE) {
+      current_props._trace[t].type = TRC_LOGMAG;
+      current_props._trace[t].enabled = 0;
+    }
+    if (current_props._trace[t].channel > 1)
+      current_props._trace[t].channel = 0;
+    if (current_props._trace[t].smith_format >= MS_END)
+      current_props._trace[t].smith_format = MS_LIN;
+  }
+  for (int m = 0; m < MARKERS_MAX; m++) {
+    if (current_props._markers[m].index >= current_props._sweep_points)
+      current_props._markers[m].index = current_props._sweep_points - 1;
+  }
+}
+
+static const char cal_crc_warning[] = "Bad CRC! Loaded";
 
 static FILE_LOAD_CALLBACK(load_cal) {
   (void)format;
-  UINT size;
-  uint32_t magic;
-  char *src = (char*)&current_props + sizeof(magic);
-  uint32_t total = sizeof(current_props) - sizeof(magic);
-  // Compare file size and try read magic header, if all OK load it
-  if (fno->fsize != sizeof(current_props) || f_read(f, &magic, sizeof(magic), &size) != FR_OK ||
-      magic != PROPERTIES_MAGIC || f_read(f, src, total, &size) != FR_OK)
-	  return "Format err";
+  if (fno->fsize != sizeof(current_props))
+    return "Format err";
+
+  const uint32_t crc_offset  = (uint32_t)offsetof(properties_t, checksum);
+  const uint32_t pts_offset  = (uint32_t)offsetof(properties_t, _sweep_points);
+  const uint32_t cpts_offset = (uint32_t)offsetof(properties_t, _cal_sweep_points);
+  uint32_t chunk[16];
+  uint32_t calc_crc = 0;
+  uint32_t file_crc = 0;
+  bool pts_ok = false;
+  bool cpts_ok = false;
+
+  // Pass 1: validate structure, sweep/cal point counts, and checksum before mutating current_props
+  for (uint32_t offset = 0; offset < sizeof(current_props); ) {
+    uint32_t rem = (uint32_t)sizeof(current_props) - offset;
+    UINT n = rem > sizeof(chunk) ? (UINT)sizeof(chunk) : (UINT)rem;
+    if (sd_read_full(f, chunk, n) != FR_OK)
+      return "Read err";
+    if (offset == 0 && chunk[0] != PROPERTIES_MAGIC)
+      return "Format err";
+    if (pts_offset >= offset && pts_offset + sizeof(uint16_t) <= offset + n) {
+      uint16_t pts = 0;
+      memcpy(&pts, (const uint8_t *)chunk + (pts_offset - offset), sizeof(pts));
+      if (pts < SWEEP_POINTS_MIN || pts > SWEEP_POINTS_MAX)
+        return "Format err";
+      pts_ok = true;
+    }
+    if (cpts_offset >= offset && cpts_offset + sizeof(uint16_t) <= offset + n) {
+      uint16_t cpts = 0;
+      memcpy(&cpts, (const uint8_t *)chunk + (cpts_offset - offset), sizeof(cpts));
+      if (cpts < SWEEP_POINTS_MIN || cpts > SWEEP_POINTS_MAX)
+        return "Format err";
+      cpts_ok = true;
+    }
+    if (offset < crc_offset) {
+      uint32_t crc_n = crc_offset - offset;
+      if (crc_n > n) crc_n = n;
+      calc_crc = properties_checksum_step(calc_crc, chunk, crc_n);
+    }
+    if (crc_offset >= offset && crc_offset + sizeof(file_crc) <= offset + n)
+      memcpy(&file_crc, (const uint8_t *)chunk + (crc_offset - offset), sizeof(file_crc));
+    offset += n;
+  }
+  if (!pts_ok || !cpts_ok)
+    return "Format err";
+
+  // Pass 2: rewind and load into current_props
+  if (f_lseek(f, 0) != FR_OK)
+    return "Read err";
+  for (size_t offset = 0; offset < sizeof(current_props); offset += sizeof(chunk)) {
+    size_t rem = sizeof(current_props) - offset;
+    UINT n = rem > sizeof(chunk) ? (UINT)sizeof(chunk) : (UINT)rem;
+    if (sd_read_full(f, chunk, n) != FR_OK)
+      return offset ? partial_import : "Read err";
+    memcpy((uint8_t *)&current_props + offset, chunk, n);
+  }
+  // Reject a changed medium, including a file with a different stored CRC.
+  if (current_props.checksum != file_crc || properties_checksum(&current_props) != calc_crc)
+    return partial_import;
+  sanitize_loaded_props();
+  if (!cal_can_apply(cal_status))
+    cal_status &= ~CALSTAT_APPLY;
+  else if (cal_status & CALSTAT_APPLY)
+    cal_eterm_defaults();
   load_properties(NO_SAVE_SLOT);
+  // Accept structurally valid legacy .cal files with a stale checksum, with a warning
+  if (calc_crc != file_crc)
+    return cal_crc_warning;
   return NULL;
 }
 
@@ -1767,12 +2132,9 @@ static FILE_LOAD_CALLBACK(load_cal) {
 #ifdef __SD_CARD_DUMP_FIRMWARE__
 static FILE_SAVE_CALLBACK(save_bin) {
   (void)format;
-  UINT size;
-//  START_PROFILE
   const char *src = (const char*)FLASH_START_ADDRESS;
   const uint32_t total = FLASH_TOTAL_SIZE;
-  return f_write(f, src, total, &size);
-//  STOP_PROFILE
+  return sd_write_full(f, src, total);
 }
 #endif
 
@@ -1784,21 +2146,34 @@ static FILE_LOAD_CALLBACK(load_cmd) {
   (void)fno;
   (void)format;
   UINT size, i, j = 0;
+  FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
+  // Isolate chunk + command line above non-cell draw region [0..2048) and below fs_file
+  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
+                     sizeof(FATFS) + sizeof(FIL) + 256U + 128U + 2048U,
+                 "spi_buffer too small to isolate load_cmd from draw region");
+  char *buf_8 = ((char *)fs_file) - buffer_size - line_size;
   char *line  = buf_8 + buffer_size;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
+  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
-      if (c == '\r') {                             // New line (Enter)
+      if (c == '\r' || c == '\n') {                // CR, LF, or CRLF
+        if (j == 0) continue;
         line[j] = 0; j = 0;
         VNAShell_executeCMDLine(line);
       }
       else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
+      else if (j < line_size - 1) line[j++] = (char)c; // Store
     }
-  }return NULL;
+  }
+  if (res != FR_OK)
+    return "Read err";
+  if (j > 0) {
+    line[j] = 0;
+    VNAShell_executeCMDLine(line);
+  }
+  return NULL;
 }
 #endif
 
@@ -1850,10 +2225,22 @@ static FRESULT ui_create_file(char *fs_filename) {
   return res;
 }
 
+static bool save_retry_notice;
+
 static void ui_save_file(char *name, uint8_t format) {
   char fs_filename[FF_LFN_BUF];
   file_save_cb_t save = file_opt[format].save;
   if (save == NULL) return;
+  bool needs_frame = format == FMT_S1P_FILE || format == FMT_S2P_FILE || format == FMT_CAL_FILE;
+  if (needs_frame && !try_begin_measurement_io()) {
+    // A yielding USB command has the previous frame. Show the refusal once
+    // the drawing workspace is available and leave the destination intact.
+    save_retry_notice = true;
+    if (keyboard_temp == 1) toggle_sweep();
+    ui_mode_normal();
+    return;
+  }
+  shell_ui_claim(SWEEP_UI_BUSY);
   // For screenshot need back to normal mode and redraw screen before capture!!
   // Redraw use spi_buffer so need do it before any file ops
   if (ui_mode != UI_NORMAL && (file_opt[format].opt & FILE_OPT_REDRAW)) {
@@ -1873,19 +2260,30 @@ static void ui_save_file(char *name, uint8_t format) {
   }
   else
     plot_printf(fs_filename, FF_LFN_BUF, "%s.%s", name, file_opt[format].ext);
-  // Create file
-//  systime_t time = chVTGetSystemTimeX();
-  FRESULT res = ui_create_file(fs_filename);
-  if (res == FR_OK) {
-//    systime_t t = chVTGetSystemTimeX();
-    res = save(fs_file, format);
-//    lcd_printfV(1, 1, "%d\n", chVTGetSystemTimeX() - t);
-    f_close(fs_file);
-//    time = chVTGetSystemTimeX() - time;
-//    shell_printf("Total time: %dms (write %d byte/sec)\r\n", time/10, total_size*10000/time);
+  touchstone_capture_t capture = TOUCHSTONE_READY;
+  if (format == FMT_S1P_FILE || format == FMT_S2P_FILE) {
+    uint8_t channels = format == FMT_S1P_FILE ? SWEEP_CH0_MEASURE : SWEEP_CH0_MEASURE | SWEEP_CH1_MEASURE;
+    capture = prepare_touchstone_export(channels);
   }
+  const char *message = capture == TOUCHSTONE_UNAVAILABLE ? TRACE_UNAVAILABLE : "Scan lacks channel";
+  if (capture == TOUCHSTONE_READY || capture == TOUCHSTONE_RESTORE_TIME) {
+    FRESULT res = ui_create_file(fs_filename);
+    if (res == FR_OK) {
+      res = save(fs_file, format);
+      FRESULT close_res = sd_close_file();
+      if (res == FR_OK)
+        res = close_res;
+    }
+    message = res == FR_OK ? fs_filename : "  Fail write  ";
+  }
+  if (capture == TOUCHSTONE_RESTORE_TIME) {
+    restore_domain_mode();
+    request_to_redraw(REDRAW_PLOT);
+  }
+  shell_ui_release_sd();
+  if (needs_frame) end_measurement_io();
   if (keyboard_temp == 1) toggle_sweep();
-  ui_message_box("SD CARD SAVE", res == FR_OK ? fs_filename : "  Fail write  ", 2000);
+  ui_message_box("SD CARD SAVE", message, 2000);
   request_to_redraw(REDRAW_AREA|REDRAW_FREQUENCY);
   ui_mode_normal();
 }
@@ -2161,7 +2559,7 @@ const menuitem_t menu_transform[] = {
   { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_STEP,    "LOW PASS\nSTEP",     menu_transform_filter_acb },
   { MT_ADV_CALLBACK, TD_FUNC_BANDPASS,        "BANDPASS",           menu_transform_filter_acb },
   { MT_ADV_CALLBACK, 0,                       "WINDOW\n " R_LINK_COLOR "%s", menu_transform_window_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2328,7 +2726,7 @@ const menuitem_t menu_measure_lc[] = {
 const menuitem_t menu_measure_cable[] = {
   { MT_ADV_CALLBACK, MEASURE_NONE,        "OFF",                menu_measure_acb },
   { MT_ADV_CALLBACK, MEASURE_S11_CABLE,   "CABLE\n (S11)",      menu_measure_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_ADV_CALLBACK, KM_ACTUAL_CABLE_LEN, "CABLE LENGTH",       menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
@@ -2380,7 +2778,7 @@ const menuitem_t menu_measure[] = {
 };
 
 // Dynamic menu selector depend from measure mode
-const menuitem_t *menu_measure_list[] = {
+const menuitem_t *const menu_measure_list[] = {
   [MEASURE_NONE] = menu_measure,
 #ifdef __USE_LC_MATCHING__
   [MEASURE_LC_MATH] = menu_measure_lc,
@@ -2533,7 +2931,7 @@ const menuitem_t menu_config[] = {
 #endif
   { MT_CALLBACK,    MENU_CONFIG_VERSION, "VERSION",       menu_config_cb },
 #ifdef __LCD_BRIGHTNESS__
-  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%%%", menu_brightness_acb },
+  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%", menu_brightness_acb },
 #endif
 #ifdef __USE_RTC__
   { MT_SUBMENU,                       0, "DATE/TIME",     menu_rtc },
@@ -2664,6 +3062,7 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
     button_t button;
     button.fg = LCD_MENU_TEXT_COLOR;
     button.icon = BUTTON_ICON_NONE;
+    button.p1.text = NULL;
     // focus only in MENU mode but not in KEYPAD mode
     if (ui_mode == UI_MENU && i == selection){
       button.bg = LCD_MENU_ACTIVE_COLOR;
@@ -2680,7 +3079,7 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
       if (m->reference) ((menuaction_acb_t)m->reference)(m->data, &button);
       // Apply custom text, from button label and
       if (button.label[0] == 0)
-        plot_printf(button.label, sizeof(button.label), m->label, button.p1.u);
+        plot_printf(button.label, sizeof(button.label), m->label, button.p1.text);
       text = button.label;
 }
     else
@@ -2698,14 +3097,14 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
 #if _USE_FONT_ != _USE_SMALL_FONT_
     if (menu_button_height < lines * FONT_GET_HEIGHT + 2) {
       lcd_set_font(FONT_SMALL);
-      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, text);
+      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, "%s", text);
   }
     else {
       lcd_set_font(FONT_NORMAL);
-      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
   }
 #else
-    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
 #endif
   }
   // Erase empty buttons
@@ -2980,7 +3379,7 @@ UI_KEYBOARD_CALLBACK(input_freq) {
   if (b) {
     if (data == ST_VAR && var_freq)
       plot_printf(b->label, sizeof(b->label), "JOG STEP\n " R_LINK_COLOR "%.3q" S_Hz, var_freq);
-    if (data == ST_STEP) b->p1.f = (float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1);
+    if (data == ST_STEP) b->p1.f = (sweep_points > 1) ? ((float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1)) : 0.0f;
     return;
   }
   set_sweep_frequency(data, keyboard_get_freq());
@@ -3083,7 +3482,7 @@ UI_KEYBOARD_CALLBACK(input_xtal) {
 UI_KEYBOARD_CALLBACK(input_harmonic) {
   (void)data;
   if (b) {b->p1.u = config._harmonic_freq_threshold; return;}
-  config._harmonic_freq_threshold = keyboard_get_uint();
+  config._harmonic_freq_threshold = clamp_harmonic_threshold(keyboard_get_uint());
 }
 
 UI_KEYBOARD_CALLBACK(input_vbat) {
@@ -3307,7 +3706,7 @@ static void draw_text_input(const char *buf) {
   uint16_t x = 14 + FONT_STR_WIDTH(5);
   uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT + NUM_INPUT_HEIGHT)/2;
   lcd_fill(x, y, FONT_STR_WIDTH(20), FONT_GET_HEIGHT);
-  lcd_printf(x, y, buf);
+  lcd_printf(x, y, "%s", buf);
 #else
   int n = 2;
   uint16_t x = 14 + FONT_STR_WIDTH(5);
@@ -3326,14 +3725,16 @@ static int num_keypad_click(int c, int kp_index) {
     if (kp_index == 0)
       return K_CANCEL;
     if (c >= KP_k && c <= KP_G) {        // Apply k, M, G input (add zeroes and shift . right)
-      uint16_t scale = c - KP_k + 1;
-      scale+= (scale<<1);
-      int i = period_pos(); if (scale + i > NUMINPUT_LEN) scale = NUMINPUT_LEN - i;
-      do {
-        char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
-        kp_buf[i+1] = kp_buf[i];
-        kp_buf[i++] = v;
-      } while (--scale);
+      int scale = (c - KP_k + 1) * 3;
+      int i = period_pos();
+      if (i < NUMINPUT_LEN) {
+        if (scale > NUMINPUT_LEN - i) scale = NUMINPUT_LEN - i;
+        while (scale--) {
+          char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
+          kp_buf[i+1] = kp_buf[i];
+          kp_buf[i++] = v;
+        }
+      }
     } else if (c >= KP_m && c <= KP_p) { // Apply m, u, n, p input (add format at end for atof function)
       const char prefix[] = {'m', 'u', 'n', 'p'};
       kp_buf[kp_index  ] = prefix[c - KP_m];
@@ -3496,13 +3897,16 @@ static void lever_search_marker(int status) {
 //      6791 ->  5000
 //       341 ->   200
 static freq_t step_round(freq_t v) {
-  // decade step
+  // decade step (cap x so x*10 and x*5 cannot overflow uint32_t)
   freq_t nx, x = 1;
-  while((nx = x*10) < v) x = nx;
+  while (x <= 400000000u && (nx = x * 10) < v) x = nx;
   // 1-2-5 step
   if (x * 2 > v) return x;
-  if (x * 5 > v) return x * 2;
-  return x * 5;
+  if (x <= 400000000u) {
+    if (x * 5 > v) return x * 2;
+    return x * 5;
+  }
+  return x * 2;
 }
 
 static void lever_frequency(uint16_t status) {
@@ -3516,12 +3920,21 @@ static void lever_frequency(uint16_t status) {
     else                     {mode = ST_SPAN;  freq = get_sweep_frequency(ST_SPAN);}
   }
   if (mode == ST_SPAN && !var_freq) {
-    if (status & EVT_UP  ) freq = step_round(freq*4 + 1);
-    if (status & EVT_DOWN) freq = step_round(freq   - 1);
+    if (status & EVT_UP  ) freq = (freq >= FREQUENCY_MAX / 4) ? FREQUENCY_MAX : step_round(freq * 4 + 1);
+    if (status & EVT_DOWN) {
+      if (freq == 0) { while (btn_wait_release() != 0); return; }
+      freq = step_round(freq - 1);
+    }
   } else {
     freq_t step = var_freq ? var_freq : step_round(get_sweep_frequency(ST_SPAN) / 4);
-    if (status & EVT_UP  ) freq+= step;
-    if (status & EVT_DOWN) freq-= step;
+    if (status & EVT_UP  ) {
+      if (step > FREQUENCY_MAX || freq > FREQUENCY_MAX - step) { while (btn_wait_release() != 0); return; }
+      freq += step;
+    }
+    if (status & EVT_DOWN) {
+      if (freq < step || freq - step < FREQUENCY_MIN) { while (btn_wait_release() != 0); return; }
+      freq -= step;
+    }
   }
   while (btn_wait_release() != 0);
   if (freq > FREQUENCY_MAX || freq < FREQUENCY_MIN) return;
@@ -3545,6 +3958,7 @@ static void lever_edelay(uint16_t status) {
 }
 
 static bool touch_pickup_marker(int touch_x, int touch_y) {
+  if (sweep_capture_unavailable()) return false;
   touch_x -= OFFSETX;
   touch_y -= OFFSETY;
   int i = MARKER_INVALID, mt, m, t;
@@ -3689,20 +4103,33 @@ static const struct {
 
 static void ui_process_lever(void) {
   uint16_t status = btn_check();
-  if (status)
+  if (status) {
+    shell_ui_begin_input();
     ui_handler[ui_mode].button(status);
+  }
 }
 
 static void ui_process_touch(void) {
   int touch_x, touch_y;
   int status = touch_check();
   if (status == EVT_TOUCH_PRESSED || status == EVT_TOUCH_DOWN) {
+    shell_ui_begin_input();
     touch_position(&touch_x, &touch_y);
     ui_handler[ui_mode].touch(touch_x, touch_y);
   }
 }
 
 void ui_process(void) {
+#ifdef __USE_SD_CARD__
+  if (save_retry_notice && try_begin_measurement_io()) {
+    save_retry_notice = false;
+    end_measurement_io();
+    ui_message_box("SD CARD SAVE", "Busy. Retry", 2000);
+  }
+#endif
+#ifdef __SD_FILE_BROWSER__
+  browser_show_import_retry();
+#endif
 //if (ui_mode >= UI_END) return; // for safe
   if (operation_requested&OP_LEVER)
     ui_process_lever();

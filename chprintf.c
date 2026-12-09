@@ -172,7 +172,7 @@ static char *ulong_freq(char *p, pfreq_t freq, int precision) {
 }
 
 #if CHPRINTF_USE_FLOAT
-static char *ftoa(char *p, float num, int precision) {
+static char *ftoa(char *p, float num, int precision, char sep) {
   // Check precision limit
   if (precision > FLOAT_PRECISION)
     precision = FLOAT_PRECISION;
@@ -184,13 +184,13 @@ static char *ftoa(char *p, float num, int precision) {
   if (k>=multi){k-=multi;l++;}
   p = long_to_string_with_divisor(p, l, 10, 0);
   if (precision) {
-    *p++ = DIGIT_SEPARATOR;
+    *p++ = sep;
     p=long_to_string_with_divisor(p, k, 10, precision);
   }
   return p;
 }
 
-static char *ftoaS(char *p, float num, int16_t precision) {
+static char *ftoaS(char *p, float num, int16_t precision, char sep) {
   char prefix=0;
   const char *ptr;
   if (num >= 1000.0f){
@@ -214,11 +214,11 @@ static char *ftoaS(char *p, float num, int16_t precision) {
     precision-=1;
   if (precision < 0)
     precision=0;
-  p=ftoa(p, num, precision);
+  p=ftoa(p, num, precision, sep);
   // remove zeros at end
   if (precision){
     while (p[-1]=='0') p--;
-    if (p[-1]==DIGIT_SEPARATOR) p--;
+    if (p[-1]==sep) p--;
   }
   if (prefix)
     *p++ = prefix;
@@ -264,7 +264,7 @@ static char *ftoaS(char *p, float num, int16_t precision) {
 #define COMPLEX             0x0080
 #define SHORT_FLOAT         0x0100
 
-int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
+static int chvprintf_sep(BaseSequentialStream *chp, const char *fmt, va_list ap, char sep) {
   char *p, *s, c, filler=' ';
   int precision, width;
   int n = 0;
@@ -409,6 +409,11 @@ int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
         value.u = va_arg(ap, uint32_t);
       else
         value.f = va_arg(ap, double);
+      if (vna_isnanf(value.f)) {
+        *p++ = 'N'; *p++ = 'a'; *p++ = 'N';
+        state &= ~PAD_ZERO;
+        break;
+      }
       if (value.f < 0) {
         state|=NEGATIVE;
         *p++ = '-';
@@ -429,12 +434,12 @@ int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
       // Set default precision
       if (state&DEFAULT_PRESCISION)
         precision = (c=='F') ? FLOAT_PREFIX_PRECISION : FLOAT_PRECISION;
-      p = (c=='F') ? ftoaS(p, value.f, precision) : ftoa(p, value.f, precision);
+      p = (c=='F') ? ftoaS(p, value.f, precision, sep) : ftoa(p, value.f, precision, sep);
 #ifdef CHPRINTF_FORCE_TRAILING_ZEROS
       if (state & PAD_ZERO) { // remove zeros at end
         state^= PAD_ZERO;
         while (p[-1]=='0') p--;
-        if (p[-1]=='.') p--;
+        if (p[-1]==sep) p--;
       }
 #endif
       break;
@@ -496,6 +501,14 @@ unsigned_common:
       width--;
     }
   }
+}
+
+int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
+  return chvprintf_sep(chp, fmt, ap, '.');
+}
+
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap) {
+  return chvprintf_sep(chp, fmt, ap, DIGIT_SEPARATOR);
 }
 
 /**
@@ -616,9 +629,8 @@ static msg_t put(void *ip, uint8_t b) {
 }
 
 static const struct printStreamVMT vmt = {NULL, NULL, put, NULL};
-// Simple print in buffer function
-int plot_printf(char *str, int size, const char *fmt, ...) {
-  va_list ap;
+
+static int vplot_printf_sep(char *str, int size, char sep, const char *fmt, va_list ap) {
   printStream ps;
   int retval;
   if (size <= 0) return 0;
@@ -627,12 +639,28 @@ int plot_printf(char *str, int size, const char *fmt, ...) {
   ps.buffer = (uint8_t *)str;
   ps.size   = size;
   // Performing the print operation using the common code.
-  va_start(ap, fmt);
-  retval = chvprintf((BaseSequentialStream *)(void *)&ps, fmt, ap);
-  va_end(ap);
+  retval = chvprintf_sep((BaseSequentialStream *)(void *)&ps, fmt, ap, sep);
   *(ps.buffer)=0;
   if (retval > size-1) retval = size-1;
   // Return number of bytes that would have been written.
+  return retval;
+}
+
+// Simple print in buffer function (LCD localized decimal separator)
+int plot_printf(char *str, int size, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int retval = vplot_printf_sep(str, size, DIGIT_SEPARATOR, fmt, ap);
+  va_end(ap);
+  return retval;
+}
+
+// Print in buffer using standard '.' decimal separator (Touchstone / host formats)
+int plot_printf_dot(char *str, int size, const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  int retval = vplot_printf_sep(str, size, '.', fmt, ap);
+  va_end(ap);
   return retval;
 }
 

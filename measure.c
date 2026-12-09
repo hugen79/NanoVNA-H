@@ -23,8 +23,100 @@
 #pragma GCC push_options
 #pragma GCC optimize ("Os")
 
-// Memory for measure cache data
-static char measure_memory[128];
+// Overlaid measure cache types and backing storage
+#ifdef __USE_LC_MATCHING__
+typedef struct {
+  float xps;   // Reactance parallel to source (can be NAN if not applicable)
+  float xs;    // Serial reactance (can be 0.0 if not applicable)
+  float xpl;   // Reactance parallel to load (can be NAN if not applicable)
+} t_lc_match;
+
+typedef struct {
+  freq_t Hz;
+  float  R0;
+  // L-Network solution structure
+  t_lc_match matches[4];
+  int16_t num_matches;
+} lc_match_array_t;
+#endif
+
+#ifdef __S21_MEASURE__
+typedef struct {
+  const char *header;
+  freq_t freq;    // resonant frequency
+  freq_t freq1;   // fp
+  uint32_t df;    // delta f = freq1 - freq
+  float l;
+  float c;
+  float c1;       // capacitor parallel
+  float r;
+  float q;        // Q factor
+} s21_analysis_t;
+
+enum {_3dB = 0, _6dB, _10dB, _20dB/*, _60dB*/, _end};
+typedef struct {
+  float f[_end];   // freq array for -3, -6, -10, -20, -60 dB logmag
+  float decade;
+  float octave;
+} s21_pass;
+
+typedef struct {
+  float fmax;
+  float vmax;
+  s21_pass lo_pass;
+  s21_pass hi_pass;
+  // Band pass filter data
+  float f_center;
+  float bw_3dB;
+  float bw_6dB;
+  float  q;
+} s21_filter_measure_t;
+#endif
+
+#ifdef __S11_CABLE_MEASURE__
+typedef struct {
+  float freq;
+  float R;
+  float len;
+  float loss;
+  float mloss;
+  float vf;
+  float C0;
+  float a, b, c;
+} s11_cable_measure_t;
+#endif
+
+#ifdef __S11_RESONANCE_MEASURE__
+#define MEASURE_RESONANCE_COUNT   6
+typedef struct {
+  struct {
+    freq_t f;
+    float  r;
+    float  x;
+  } data[MEASURE_RESONANCE_COUNT];
+  uint8_t count;
+} s11_resonance_measure_t;
+#endif
+
+typedef union {
+#ifdef __USE_LC_MATCHING__
+  lc_match_array_t lc_match;
+#endif
+#ifdef __S21_MEASURE__
+  s21_analysis_t s21_analysis;
+  s21_filter_measure_t s21_filter;
+#endif
+#ifdef __S11_CABLE_MEASURE__
+  s11_cable_measure_t s11_cable;
+#endif
+#ifdef __S11_RESONANCE_MEASURE__
+  s11_resonance_measure_t s11_resonance;
+#endif
+  uint32_t align_word;
+} measure_memory_t;
+
+// Memory for measure cache data (exact union size = 76 B on 32-bit ARM targets)
+static _Alignas(measure_memory_t) uint8_t measure_memory[sizeof(measure_memory_t)];
 
 // Measure math functions
 // quadratic function solver
@@ -91,8 +183,8 @@ static float search_peak_value(uint16_t *xp, get_value_t get, bool mode){
       x = i;
     }
   }
-  if (x < 1 || x >= sweep_points - 1) return y2;
   *xp = x;
+  if (x < 1 || x >= sweep_points - 1) return y2;
   float y1 = get(x-1);
   float y3 = get(x+1);
   if (y1 == y3) return y2;
@@ -121,11 +213,13 @@ float linear_interpolation(float y1, float y2, float x) {
 }
 
 static bool measure_get_value(uint16_t ch, freq_t f, float *data){
-  if (f < frequency0 || f > frequency1)
+  if (sweep_points < 3 || f < frequency0 || f > frequency1)
     return false;
   // Search k1
   uint32_t _points = sweep_points - 1;
   freq_t span = frequency1 - frequency0;
+  if (span == 0)
+    return false;
   uint32_t idx = (uint64_t)(f - frequency0) * (uint64_t)_points / span;
   if ((uint32_t)(idx - 1) > _points - 2) return false;  // Need 0 < idx < _points
   uint64_t v = (uint64_t)span * idx + _points/2;
@@ -200,25 +294,11 @@ void linear_regression(int N, get_value_t getx, get_value_t gety, float *result)
 }
 
 #ifdef __USE_LC_MATCHING__
-// calculate physical component values to match an impendace to 'ref_impedance' (ie 50R)
-typedef struct
-{
-   float xps;   // Reactance parallel to source (can be NAN if not applicable)
-   float xs;    // Serial reactance (can be 0.0 if not applicable)
-   float xpl;   // Reactance parallel to load (can be NAN if not applicable)
-} t_lc_match;
-
-typedef struct
-{
-   freq_t Hz;
-   float  R0;
-   // L-Network solution structure
-   t_lc_match matches[4];
-   int16_t num_matches;
-} lc_match_array_t;
-
 // Size = 60 bytes
 static lc_match_array_t *lc_match_array = (lc_match_array_t *)measure_memory;
+_Static_assert(sizeof(measure_memory) >= sizeof(lc_match_array_t) &&
+               _Alignof(measure_memory) >= _Alignof(lc_match_array_t),
+               "measure_memory too small or underaligned for lc_match_array_t");
 
 // Calculate two solutions for ZL where (R + X * X / R) > R0
 static void lc_match_calc_hi(float R0, float RL, float XL, t_lc_match *matches) {
@@ -367,21 +447,10 @@ static void draw_lc_match(int xp, int yp) {
 #endif // __USE_LC_MATCHING__
 
 #ifdef __S21_MEASURE__
-typedef struct {
-  const char *header;
-  freq_t freq;    // resonant frequency
-  freq_t freq1;   // fp
-  uint32_t df;    // delta f = freq1 - freq
-  float l;
-  float c;
-  float c1;       // capacitor parallel
-  float r;
-  float q;        // Q factor
-//  freq_t f1;
-//  freq_t f2;
-//  float tan45;
-} s21_analysis_t;
 static s21_analysis_t *s21_measure = (s21_analysis_t *)measure_memory;
+_Static_assert(sizeof(measure_memory) >= sizeof(s21_analysis_t) &&
+               _Alignof(measure_memory) >= _Alignof(s21_analysis_t),
+               "measure_memory too small or underaligned for s21_analysis_t");
 
 static float s21pow2(uint16_t i) {
   const float re = measured[1][i][0]; // S21 real
@@ -438,7 +507,7 @@ static void analysis_lcseries(void) {
   s21_measure->header = "LC-SERIES";
   // Peak value and it frequency index search
   float ypeak = search_peak_value(&xp, s21pow2, MEASURE_SEARCH_MAX);
-  if (xp == 0) return; // peak not found
+  if (xp == 0 || xp >= sweep_points - 1) return; // peak not found
   // motional resistance, Rm
   s21_measure->r = 2 * config._measure_r * (1.0f / vna_sqrtf(ypeak) - 1.0f);
   if(s21_measure->r < 0) return;
@@ -476,7 +545,7 @@ static void analysis_xtalseries(void) {
   // search S21 min
   uint16_t xp=0;
   search_peak_value(&xp, s21pow2, MEASURE_SEARCH_MIN);
-  if (xp == 0) return;
+  if (xp == 0 || xp >= sweep_points - 1) return;
   set_marker_index(3, xp);
 
   freq_t freq1 = getFrequency(xp);
@@ -526,26 +595,11 @@ static void prepare_series(uint8_t type, uint8_t update_mask) {
   markmap_all_markers();
 }
 
-enum                                  {_3dB = 0, _6dB, _10dB, _20dB/*, _60dB*/, _end};
 static const float filter_att[_end] = {3.0f    , 6.0f, 10.0f, 20.0f/*, 60.0f*/};
-typedef struct {
-  float f[_end];   // freq array for -3, -6, -10, -20, -60 dB logmag
-  float decade;
-  float octave;
-} s21_pass;
-
-typedef struct {
-  float fmax;
-  float vmax;
-  s21_pass lo_pass;
-  s21_pass hi_pass;
-  // Band pass filter data
-  float f_center;
-  float bw_3dB;
-  float bw_6dB;
-  float  q;
-} s21_filter_measure_t;
 static s21_filter_measure_t *s21_filter = (s21_filter_measure_t *)measure_memory;
+_Static_assert(sizeof(measure_memory) >= sizeof(s21_filter_measure_t) &&
+               _Alignof(measure_memory) >= _Alignof(s21_filter_measure_t),
+               "measure_memory too small or underaligned for s21_filter_measure_t");
 
 static void draw_s21_pass(int xp, int yp, s21_pass *p, const char *name) {
   cell_printf(xp, yp, name);
@@ -637,17 +691,10 @@ static void prepare_filter(uint8_t type, uint8_t update_mask) {
 #endif // __S21_MEASURE__
 
 #ifdef __S11_CABLE_MEASURE__
-typedef struct {
-  float freq;
-  float R;
-  float len;
-  float loss;
-  float mloss;
-  float vf;
-  float C0;
-  float a, b, c;
-} s11_cable_measure_t;
 static s11_cable_measure_t *s11_cable = (s11_cable_measure_t *)measure_memory;
+_Static_assert(sizeof(measure_memory) >= sizeof(s11_cable_measure_t) &&
+               _Alignof(measure_memory) >= _Alignof(s11_cable_measure_t),
+               "measure_memory too small or underaligned for s11_cable_measure_t");
 float real_cable_len = 0.0f;
 
 static float s11imag(uint16_t i) {
@@ -719,16 +766,10 @@ static void prepare_s11_cable(uint8_t type, uint8_t update_mask) {
 #endif // __S11_CABLE_MEASURE__
 
 #ifdef __S11_RESONANCE_MEASURE__
-#define MEASURE_RESONANCE_COUNT   6
-typedef struct {
-  struct {
-    freq_t f;
-    float  r;
-    float  x;
-  } data[MEASURE_RESONANCE_COUNT];
-  uint8_t count;
-} s11_resonance_measure_t;
 static s11_resonance_measure_t *s11_resonance = (s11_resonance_measure_t *)measure_memory;
+_Static_assert(sizeof(measure_memory) >= sizeof(s11_resonance_measure_t) &&
+               _Alignof(measure_memory) >= _Alignof(s11_resonance_measure_t),
+               "measure_memory too small or underaligned for s11_resonance_measure_t");
 
 
 static float s11_resonance_value(uint16_t i) {

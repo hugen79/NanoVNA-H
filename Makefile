@@ -72,10 +72,6 @@ endif
 # Build global options
 ##############################################################################
 
-ifeq ($(VERSION),)
-  VERSION="$(shell git describe --tags)"
-endif
-
 ##############################################################################
 # Architecture or project specific options
 #
@@ -86,7 +82,7 @@ endif
 # Stack size to be allocated to the Cortex-M process stack. This stack is
 # the stack used by the main() thread.
 ifeq ($(USE_PROCESS_STACKSIZE),)
-  USE_PROCESS_STACKSIZE = 0x200
+  USE_PROCESS_STACKSIZE = 0x280
 endif
 # Stack size to the allocated to the Cortex-M main/exceptions stack. This
 # stack is used for processing interrupts and exceptions.
@@ -110,7 +106,7 @@ endif
 
 # Imported source files and paths
 #CHIBIOS = ../ChibiOS-RT
-CHIBIOS = ChibiOS
+CHIBIOS ?= ChibiOS
 PROJ = .
 # Startup files.
 # HAL-OSAL files (optional).
@@ -251,9 +247,12 @@ CPPWARN = -Wall -Wextra -Wundef
 
 # List all user C define here, like -D_DEBUG=1
 ifeq ($(TARGET),F303)
- UDEFS = -DARM_MATH_CM4 -DVERSION=\"$(VERSION)\" -DNANOVNA_F303
+ UDEFS = -DARM_MATH_CM4 -DNANOVNA_F303
 else
- UDEFS = -DARM_MATH_CM0 -DVERSION=\"$(VERSION)\" 
+ UDEFS = -DARM_MATH_CM0
+endif
+ifneq ($(strip $(VERSION)),)
+ UDEFS += -DVERSION=\"$(VERSION)\"
 endif
 #Enable if use RTC and need auto select source LSE or LSI
 UDEFS+= -DVNA_AUTO_SELECT_RTC_SOURCE
@@ -277,11 +276,36 @@ ULIBS = -lm
 # End of user defines
 ##############################################################################
 
+ifeq ($(BUILDDIR),)
+  BUILDDIR = build
+endif
+ifeq ($(BUILDDIR),.)
+  BUILDDIR = build
+endif
+DEPDIR = $(BUILDDIR)/dep
 RULESPATH = $(CHIBIOS)/os/common/startup/ARMCMx/compilers/GCC
-include $(RULESPATH)/rules.mk
+ifneq ($(wildcard $(RULESPATH)/rules.mk),)
+  $(shell mkdir -p "$(BUILDDIR)" && sed 's#\.dep#$(DEPDIR)#g' "$(RULESPATH)/rules.mk" > "$(BUILDDIR)/chibios-rules.mk")
+  include $(BUILDDIR)/chibios-rules.mk
+else
+  include $(RULESPATH)/rules.mk
+endif
 
-flash: build/$(PROJECT).bin
-	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/$(PROJECT).bin
+# Optimize cold UI/storage/FatFs/LCD/hardware/formatting code for size while keeping hot RF/DSP/sweep/plot paths at -O2
+COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o)
+$(COLD_OBJS): COPT += -Os
+
+# Fail the build if spi_buffer slips off 4-byte alignment under -Os or future linker changes
+POST_MAKE_ALL_RULE_HOOK: $(BUILDDIR)/$(PROJECT).elf
+	@addr=$$($(TRGT)nm "$(BUILDDIR)/$(PROJECT).elf" | awk '$$3 == "spi_buffer" { print $$1; exit }'); \
+	test -n "$$addr" || { echo "ERROR: spi_buffer missing from $(BUILDDIR)/$(PROJECT).elf" >&2; exit 1; }; \
+	last=$${addr#$${addr%?}}; \
+	case "$$last" in 0|4|8|c|C) ;; *) \
+	  echo "ERROR: spi_buffer in $(BUILDDIR)/$(PROJECT).elf at 0x$$addr is not 4-byte aligned" >&2; exit 1 ;; \
+	esac
+
+flash: $(BUILDDIR)/$(PROJECT).bin
+	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BUILDDIR)/$(PROJECT).bin
 
 dfu:
 	-@printf "reset dfu\r" >/dev/cu.usbmodem401

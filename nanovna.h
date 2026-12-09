@@ -20,6 +20,8 @@
  */
 #pragma once
 #include "ch.h"
+#include "hal.h"
+#include <stdarg.h>
 
 //#define __MS5351__
 #define __ZEETK__
@@ -189,6 +191,13 @@
 #else
 #define FREQUENCY_THRESHOLD      290000110U
 #endif
+// Harmonic threshold bounds:
+// Lower bound (>= 257,142,858 Hz -> 260 MHz) preserves monotone reachability of
+// all rows in H4_SI5351 (7*T > 1800 MHz, 5*T > 1200 MHz, 3*T > 600 MHz) and
+// 36H/37H up to 2 GHz. Upper bound caps PLLB at the shipped proven default
+// (4*T <= 1200 MHz) while bracketing both shipped defaults (290M110, 300M110).
+#define HARMONIC_THRESHOLD_MIN   260000000U
+#define HARMONIC_THRESHOLD_MAX   300000110U
 
 // XTAL frequency on si5351
 #define XTALFREQ                 26000000U
@@ -309,6 +318,13 @@ extern float measured[2][SWEEP_POINTS_MAX][2];
 #define CALSTAT_INTERPOLATED (1<<9)
 #define CALSTAT_ENHANCED_RESPONSE (1<<10)
 
+#define CALSTAT_RAW_MASK  (CALSTAT_OPEN | CALSTAT_SHORT | CALSTAT_THRU)
+#define CALSTAT_TERM_MASK (CALSTAT_ED | CALSTAT_ES | CALSTAT_ER | CALSTAT_ET | CALSTAT_EX)
+
+static inline bool cal_can_apply(uint16_t status) {
+  return ((status & CALSTAT_RAW_MASK) == 0) && ((status & CALSTAT_TERM_MASK) != 0);
+}
+
 #define ETERM_ED 0 /* error term directivity */
 #define ETERM_ES 1 /* error term source match */
 #define ETERM_ER 2 /* error term refrection tracking */
@@ -321,10 +337,10 @@ extern float measured[2][SWEEP_POINTS_MAX][2];
 #define FFT_SIZE   512
 #endif
 
-void cal_collect(uint16_t type);
+bool cal_collect(uint16_t type);
 void cal_done(void);
+void cal_eterm_defaults(void);
 
-#define MAX_FREQ_TYPE 5
 enum stimulus_type {
   ST_START=0, ST_STOP, ST_CENTER, ST_CW, ST_SPAN, ST_STEP, ST_VAR
 };
@@ -360,7 +376,16 @@ inline void delayMilliseconds(uint32_t ms) {_delay_8t(ms*125*STM32_CORE_CLOCK);}
 
 void pause_sweep(void);
 void toggle_sweep(void);
+bool restore_sweep_grid(void);
 int  load_properties(uint32_t id);
+bool restore_after_cal_read_error(uint8_t display_domain);
+bool try_begin_measurement_io(void);
+void end_measurement_io(void);
+bool sweep_capture_is_frozen(void);
+bool remeasure_import_grid(bool frozen);
+bool sweep_capture_unavailable(void);
+#define TRACE_UNAVAILABLE "Trace unavailable"
+#define ACQUISITION_UNAVAILABLE "Acquisition unavailable"
 
 #ifdef __USE_BACKUP__
 void update_backup_data(void);
@@ -376,6 +401,7 @@ void VNAShell_executeCMDLine(char *line);
 #define REMOTE_NONE     0
 #define REMOTE_PRESS    1
 #define REMOTE_RELEASE  2
+#define REMOTE_TAP      3
 typedef struct {
   char new_str[6];
   int16_t x;
@@ -387,14 +413,21 @@ void remote_touch_set(uint16_t state, int16_t x, int16_t y);
 void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 #endif
 
-#define SWEEP_ENABLE  0x01
-#define SWEEP_ONCE    0x02
-#define SWEEP_BINARY  0x08
-#define SWEEP_REMOTE  0x40
-#define SWEEP_UI_MODE 0x80
+#define SWEEP_ENABLE    0x01
+#define SWEEP_ONCE      0x02
+#define SWEEP_SCAN_GRID 0x04
+#define SWEEP_BINARY    0x08
+#define SWEEP_REMOTE_MODAL 0x10
+#define SWEEP_UI_BUSY   0x20
+#define SWEEP_REMOTE    0x40
+#define SWEEP_UI_MODE   0x80
 
 extern  uint8_t sweep_mode;
-extern const char *info_about[];
+void shell_ui_claim(uint8_t flag);
+void shell_ui_begin_input(void);
+void shell_ui_release_sd(void);
+void ui_redraw_after_flip(void);
+extern const char *const info_about[];
 
 /*
  * Measure timings for si5351 generator, after ready
@@ -1080,6 +1113,7 @@ float groupdelay_from_array(int i, const float *v);
 void plot_init(void);
 void update_grid(freq_t fstart, freq_t fstop);
 void request_to_redraw(uint16_t mask);
+void request_battery_redraw(void);
 void request_to_draw_cells_behind_menu(void);
 void request_to_draw_cells_behind_numeric_input(void);
 void request_to_draw_marker(uint16_t idx);
@@ -1260,7 +1294,8 @@ enum {
 extern pixel_t foreground_color;
 extern pixel_t background_color;
 
-extern pixel_t spi_buffer[SPI_BUFFER_SIZE];
+extern pixel_t spi_buffer[SPI_BUFFER_SIZE] __attribute__((aligned(4)));
+_Static_assert(__alignof__(spi_buffer) >= 4, "spi_buffer must be 4-byte aligned");
 
 typedef struct {
   uint8_t transparent : 1;
@@ -1327,6 +1362,16 @@ void     lcd_set_flip(bool flip);
 // FatFS file object (at the end of spi_buffer)
 #define fs_file      (   FIL*)(((uint8_t*)(&spi_buffer[SPI_BUFFER_SIZE])) - sizeof(FATFS) - sizeof(FIL))
 #endif
+
+FRESULT sd_read_full(FIL *f, void *buf, UINT len);
+
+// On error FatFs can retain the file object in the shared drawing buffer.
+// Unregister it before drawing resumes. The next operation mounts afresh.
+static inline FRESULT sd_close_file(void) {
+  FRESULT result = f_close(fs_file);
+  if (result != FR_OK) f_mount(NULL, "", 0);
+  return result;
+}
 
 void testLog(void);        // debug log
 #endif
@@ -1407,7 +1452,7 @@ const properties_t *get_properties(uint32_t id);
 int config_save(void);
 int config_recall(void);
 
-void clear_all_config_prop_data(void);
+int clear_all_config_prop_data(void);
 
 /*
  * ui.c
@@ -1438,9 +1483,41 @@ extern uint8_t operation_requested;
  * misclinous
  */
 int plot_printf(char *str, int, const char *fmt, ...);
+int plot_printf_dot(char *str, int size, const char *fmt, ...);
+int chvprintf_lcd(BaseSequentialStream *chp, const char *fmt, va_list ap);
+uint32_t properties_checksum_step(uint32_t value, const void *start, size_t len);
+uint32_t properties_checksum(const properties_t *src);
+#define SWEEP_CH0_MEASURE (1U << 0)
+#define SWEEP_CH1_MEASURE (1U << 1)
+typedef enum {
+  TOUCHSTONE_READY,
+  TOUCHSTONE_RESTORE_TIME,
+  TOUCHSTONE_MISSING_CHANNEL,
+  TOUCHSTONE_UNAVAILABLE
+} touchstone_capture_t;
+touchstone_capture_t prepare_touchstone_export(uint8_t required_channels);
+void invalidate_sweep_capture(void);
+void restore_domain_mode(void);
+void mark_imported_sweep(void);
 #define PULSE do { palClearPad(GPIOC, GPIOC_LED); palSetPad(GPIOC, GPIOC_LED);} while(0)
 
 #define ARRAY_COUNT(a)    (sizeof(a)/sizeof(*(a)))
+
+static inline uint32_t clamp_harmonic_threshold(uint32_t value) {
+  if (value < HARMONIC_THRESHOLD_MIN)
+    return HARMONIC_THRESHOLD_MIN;
+  if (value > HARMONIC_THRESHOLD_MAX)
+    return HARMONIC_THRESHOLD_MAX;
+  return value;
+}
+
+static inline uint16_t clamp_sweep_points(uint16_t points) {
+  if (points < SWEEP_POINTS_MIN)
+    return SWEEP_POINTS_MIN;
+  if (points > SWEEP_POINTS_MAX)
+    return SWEEP_POINTS_MAX;
+  return points;
+}
 // Speed profile definition
 #define START_PROFILE   systime_t time = chVTGetSystemTimeX();
 #define STOP_PROFILE    {lcd_printfV(1, 1, "T:%08d", chVTGetSystemTimeX() - time);}

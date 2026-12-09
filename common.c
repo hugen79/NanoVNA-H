@@ -89,7 +89,19 @@ float my_atof(const char *p) {
   }
   if (*p) {
     int exp = 0;
-    if (*p == 'e' || *p == 'E') exp = my_atoi(&p[1]);
+    if (*p == 'e' || *p == 'E') {
+      bool eneg = false;
+      p++;
+      if (*p == '-') { eneg = true; p++; }
+      else if (*p == '+') p++;
+      uint32_t c;
+      while ((c = (uint32_t)(unsigned char)(*p - '0')) < 10u) {
+        if (exp < 38)
+          exp = exp * 10 + (int)c;
+        p++;
+      }
+      if (eneg) exp = -exp;
+    }
     else if (*p == 'G') exp =  9; // Giga
     else if (*p == 'M') exp =  6; // Mega
     else if (*p == 'k') exp =  3; // kilo
@@ -97,6 +109,8 @@ float my_atof(const char *p) {
     else if (*p == 'u') exp = -6; // micro
     else if (*p == 'n') exp = -9; // nano
     else if (*p == 'p') exp =-12; // pico
+    if (exp >  38) exp =  38;
+    if (exp < -38) exp = -38;
     if (exp > 0) do {x*= 1e+1f;} while (--exp);
     if (exp < 0) do {x*= 1e-1f;} while (++exp);
   }
