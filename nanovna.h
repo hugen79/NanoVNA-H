@@ -1418,8 +1418,15 @@ get_sweep_frequency(uint16_t type)
     case ST_CENTER: return (frequency0>>1) + (frequency1>>1) + (frequency0&1);
     case ST_SPAN:   return frequency1 - frequency0;
     case ST_CW:     return frequency0;
+    case ST_STEP:   return sweep_points > 1 ? (frequency1 - frequency0) / (sweep_points - 1) : 0;
+    case ST_VAR:    return var_freq;
   }
   return 0;
+}
+
+// Keep fractional Hz for display even when integer grid steps alternate.
+static inline float sweep_step_hz(void) {
+  return sweep_points > 1 ? (float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1) : 0.0f;
 }
 
 int caldata_save(uint32_t id);

@@ -495,7 +495,59 @@ static void test_syn24_usb_serial_descriptor(void) {
   CHECK(memcmp(spi_buffer, canary, sizeof(spi_buffer)) == 0);
 }
 
+static void test_screenshot_rows(void) {
+  uint8_t rgb[3];
+  for (unsigned c = 0; c < 65536; ++c) {
+    tiff_rgb888(c, rgb);
+    CHECK(((rgb[0] >> 3) << 11 | (rgb[1] >> 2) << 5 | rgb[2] >> 3) == (int)c);
+  }
+  CHECK(rgb[0] == 255 && rgb[1] == 255 && rgb[2] == 255);
+  char row[1440], packed[1500];
+  const unsigned lengths[] = {0,1,2,3,127,128,129,320,480,960,1440};
+  for (unsigned mode = 0; mode < 3; ++mode) {
+    for (unsigned i = 0; i < sizeof(row); ++i)
+      row[i] = mode == 0 ? 255 : mode == 1 ? i : i / (1 + (i % 5));
+    for (unsigned j = 0; j < ARRAY_COUNT(lengths); ++j) {
+      unsigned len = lengths[j], pos = 0, out = 0;
+      unsigned end = packbits(row, packed, len);
+      if (mode == 0 && len == 960) CHECK(end == 16);
+      if (mode == 1 && len == 960) CHECK(end == 968);
+      while (pos < end) {
+        int tag = (int8_t)packed[pos++];
+        CHECK(tag != -128);
+        unsigned count = 1 + abs(tag);
+        CHECK(out + count <= len && pos + (tag < 0 ? 1 : count) <= end);
+        for (unsigned k = 0; k < count; ++k)
+          CHECK(row[out++] == packed[pos + (tag < 0 ? 0 : k)]);
+        pos += tag < 0 ? 1 : count;
+      }
+      CHECK(out == len);
+    }
+  }
+}
+
+static void test_menu_values(void) {
+  reset_host_state();
+  frequency1 = frequency0 + 31;
+  var_freq = 4321;
+  CHECK(get_sweep_frequency(ST_VAR) == 4321 && get_sweep_frequency(ST_STEP) == 1);
+  CHECK(fabsf(sweep_step_hz() - 1.55f) < 1e-6f);
+  sweep_points = 1;
+  CHECK(!get_sweep_frequency(ST_STEP) && !sweep_step_hz());
+  current_trace = 0;
+  trace[0].type = TRC_LOGMAG;
+  set_trace_scale(0, 10.0f);
+  set_trace_refpos(0, 7.0f);
+  button_t button = {0};
+  input_scale(0, &button);
+  CHECK(strstr(button.label, "10"));
+  input_ref(0, &button);
+  CHECK(strstr(button.label, "7"));
+}
+
 int main(void) {
+  test_screenshot_rows();
+  test_menu_values();
   test_syn23_script_draw_isolation();
   test_syn24_usb_serial_descriptor();
   printf("test_wi8_shared_buffers: all checks passed\n");

@@ -64,6 +64,7 @@ extern inline void set_backup_data32(uint16_t id, uint32_t data);
 #pragma GCC diagnostic ignored "-Warray-bounds"
 #pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
 #include "../../ui.c"
+#include "../../fonts/Font6x10.c"
 #pragma GCC diagnostic pop
 #undef main
 
@@ -246,13 +247,14 @@ void dsp_process(audio_sample_t *capture, size_t length) { (void)capture; (void)
 
 void lcd_init(void) {}
 void lcd_clear_screen(void) {}
-void lcd_fill(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+static int fill_x, fill_w, glyph_x, glyph_count;
+void lcd_fill(int x, int y, int w, int h) { fill_x=x; fill_w=w; (void)y; (void)h; }
 void lcd_bulk(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 void lcd_line(int x0, int y0, int x1, int y1) { (void)x0; (void)y0; (void)x1; (void)y1; }
 void lcd_blitBitmap(uint16_t x, uint16_t y, uint16_t width, uint16_t height, const uint8_t *bitmap) {
   (void)x; (void)y; (void)width; (void)height; (void)bitmap;
 }
-int lcd_drawchar_size(uint8_t ch, int x, int y, uint8_t size) { (void)ch; (void)x; (void)y; (void)size; return 0; }
+int lcd_drawchar_size(uint8_t ch, int x, int y, uint8_t size) { glyph_x=x; ++glyph_count; (void)y; return size * FONT_GET_WIDTH(ch); }
 void lcd_drawfont(uint8_t ch, int x, int y) { (void)ch; (void)x; (void)y; }
 void lcd_drawstring_size(const char *str, int x, int y, uint8_t size) { (void)str; (void)x; (void)y; (void)size; }
 int lcd_printf(int x, int y, const char *fmt, ...) { (void)x; (void)y; (void)fmt; return 0; }
@@ -732,6 +734,13 @@ static void test_syn10_cmd_dump(void) {
 }
 
 int main(void) {
+  int start = 14 + FONT_STR_WIDTH(5);
+  CHECK(txt_keypad_click('W', 0) == K_CONTINUE && glyph_x == start);
+  CHECK(txt_keypad_click('I', 1) == K_CONTINUE && glyph_x == start + 2 * FONT_GET_WIDTH('W'));
+  CHECK(txt_keypad_click(S_LARROW[0], 2) == K_CONTINUE);
+  CHECK(fill_x == glyph_x && fill_w == 2 * FONT_GET_WIDTH('I'));
+  CHECK(txt_keypad_click(S_LARROW[0], 1) == K_CONTINUE);
+  CHECK(fill_x == start && fill_w == 2 * FONT_GET_WIDTH('W') && glyph_count == 2);
   test_syn06_keypad();
   test_syn07_lever_and_step_round();
   test_syn08_config_and_flip();

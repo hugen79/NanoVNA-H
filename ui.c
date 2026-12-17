@@ -1690,6 +1690,13 @@ static const uint8_t tif_header[] = {
                                                           //   After Image data
 };
 
+static inline void tiff_rgb888(uint16_t color, uint8_t *dst) {
+  unsigned r = color >> 11, g = (color >> 5) & 63, b = color & 31;
+  dst[0] = (r << 3) | (r >> 2);
+  dst[1] = (g << 2) | (g >> 4);
+  dst[2] = (b << 3) | (b >> 2);
+}
+
 static FILE_SAVE_CALLBACK(save_tiff) {
   (void)format;
   UINT size;
@@ -1706,10 +1713,8 @@ static FILE_SAVE_CALLBACK(save_tiff) {
     // Convert to RGB888
     for (int x = LCD_WIDTH - 1; x >= 0; x--) {
       uint16_t color = (buf_16[x] << 8) | (buf_16[x] >> 8);
-      buf_8[3*x + 0] = (color>>8) & 0xF8;// if (buf_8[3*x + 0] < 0) buf_8[3*x + 0]+= 7;
-      buf_8[3*x + 1] = (color>>3) & 0xFC;// if (buf_8[3*x + 1] < 0) buf_8[3*x + 1]+= 3;
-      buf_8[3*x + 2] = (color<<3) & 0xF8;// if (buf_8[3*x + 2] < 0) buf_8[3*x + 2]+= 7;
-  }
+      tiff_rgb888(color, (uint8_t *)buf_8 + 3*x);
+    }
     size = packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
     res = f_write(f, buf_16, size, &size);
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
@@ -2981,7 +2986,7 @@ UI_KEYBOARD_CALLBACK(input_freq) {
   if (b) {
     if (data == ST_VAR && var_freq)
       plot_printf(b->label, sizeof(b->label), "JOG STEP\n " R_LINK_COLOR "%.3q" S_Hz, var_freq);
-    if (data == ST_STEP) b->p1.f = (sweep_points > 1) ? ((float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1)) : 0.0f;
+    if (data == ST_STEP) b->p1.f = sweep_step_hz();
     return;
   }
   set_sweep_frequency(data, keyboard_get_freq());
@@ -3029,13 +3034,22 @@ UI_KEYBOARD_CALLBACK(input_amplitude) {
 
 UI_KEYBOARD_CALLBACK(input_scale) {
   (void)data;
-  if (b) return;
+  if (current_trace == TRACE_INVALID) return;
+  if (b) {
+    plot_printf(b->label, sizeof(b->label), "SCALE/DIV\n " R_LINK_COLOR "%.4F%s",
+                get_trace_scale(current_trace), trace_info_list[trace[current_trace].type].symbol);
+    return;
+  }
   set_trace_scale(current_trace, keyboard_get_float());
 }
 
 UI_KEYBOARD_CALLBACK(input_ref) {
   (void)data;
-  if (b) return;
+  if (current_trace == TRACE_INVALID) return;
+  if (b) {
+    plot_printf(b->label, sizeof(b->label), "REF POSITION\n " R_LINK_COLOR "%.4F", get_trace_refpos(current_trace));
+    return;
+  }
   set_trace_refpos(current_trace, keyboard_get_float());
 }
 
@@ -3302,20 +3316,15 @@ static void draw_numeric_input(const char *buf) {
   lcd_fill(x, y, NUM_FONT_GET_WIDTH+2+10, NUM_FONT_GET_HEIGHT);
 }
 
-static void draw_text_input(const char *buf) {
+// The keypad appends or removes one glyph. Keep the unchanged prefix on screen.
+static void draw_text_input(int index, uint8_t glyph, bool erase) {
   lcd_set_colors(LCD_INPUT_TEXT_COLOR, LCD_INPUT_BG_COLOR);
-#if 0
-  uint16_t x = 14 + FONT_STR_WIDTH(5);
-  uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT + NUM_INPUT_HEIGHT)/2;
-  lcd_fill(x, y, FONT_STR_WIDTH(20), FONT_GET_HEIGHT);
-  lcd_printf(x, y, "%s", buf);
-#else
-  int n = 2;
-  uint16_t x = 14 + FONT_STR_WIDTH(5);
-  uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT*n + NUM_INPUT_HEIGHT)/2;
-  lcd_fill(x, y, FONT_STR_WIDTH(20) * n, FONT_GET_HEIGHT*n);
-  lcd_drawstring_size(buf, x, y, n);
-#endif
+  const int n = 2;
+  int x = 14 + FONT_STR_WIDTH(5);
+  int y = LCD_HEIGHT-(FONT_GET_HEIGHT*n + NUM_INPUT_HEIGHT)/2;
+  for (int i = 0; i < index; ++i) x += n * FONT_GET_WIDTH((uint8_t)kp_buf[i]);
+  if (erase) lcd_fill(x, y, n * FONT_GET_WIDTH(glyph), n * FONT_GET_HEIGHT);
+  else lcd_drawchar_size(glyph, x, y, n);
 }
 
 //=====================================================================================================
@@ -3375,11 +3384,12 @@ static int txt_keypad_click(int c, int kp_index) {
     if (kp_index == 0)
       return K_CANCEL;
     --kp_index;
+    draw_text_input(kp_index, kp_buf[kp_index], true);
   } else if (kp_index < TXTINPUT_LEN) { // any other text input
+    draw_text_input(kp_index, c, false);
     kp_buf[kp_index++] = c;
   }
   kp_buf[kp_index] = '\0';
-  draw_text_input(kp_buf);
   return K_CONTINUE;
 }
 
