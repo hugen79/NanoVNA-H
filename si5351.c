@@ -279,7 +279,8 @@ si5351_setupMultisynth(uint32_t  channel,
 
   /* Configure the clk control and enable the output */
   chctrl|= SI5351_CLK_INPUT_MULTISYNTH_N;
-  if (num == 0)
+  // div is in units of 1/128. Integer mode requires an even divider.
+  if (num == 0 && (div & 0xffU) == 0)
     chctrl|= SI5351_CLK_INTEGER_MODE;
   if (clk_cache[channel] != chctrl) {
     si5351_write(SI5351_REG_16_CLK0_CONTROL + channel, chctrl);
@@ -287,35 +288,40 @@ si5351_setupMultisynth(uint32_t  channel,
   }
 }
 
-// Find better approximate values for n/d
-#define MAX_DENOMINATOR ((1 << 20) - 1)
-static void approximate_fraction(uint32_t *n, uint32_t *d)
+// Fit a proper remainder n/d to P2/P3. Return the carry into P1.
+#define MAX_DENOMINATOR ((1U << 20) - 1)
+static uint32_t approximate_fraction(uint32_t *n, uint32_t *d)
 {
-#if 1
-  // cf. https://github.com/python/cpython/blob/master/Lib/fractions.py#L227
-  uint32_t denom = *d;
-  if (denom > MAX_DENOMINATOR) {
-    uint32_t num = *n;
-    uint32_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
-    while (denom != 0) {
-      uint32_t a = num / denom;
-      uint32_t b = num % denom;
-      uint32_t q2 = q0 + a*q1;
-      if (q2 > MAX_DENOMINATOR)
-        break;
-      uint32_t p2 = p0 + a*p1;
-      p0 = p1; q0 = q1; p1 = p2; q1 = q2;
-      num = denom; denom = b;
+  uint32_t num = *n, denom = *d;
+  if (denom <= MAX_DENOMINATOR) return 0;
+
+  // Skip the initial zero quotient and alternate convergents in place.
+  // Each denominator is bounded by the input denominator (uint32_t).
+  uint32_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+  while (num) {
+    uint32_t a = denom / num;
+    q1 += a * q0;
+    if (q1 > MAX_DENOMINATOR) break;
+    p1 += a * p0;
+    denom -= a * num;
+    if (!denom) {
+      p0 = p1;
+      q0 = q1;
+      break;
     }
-    *n = p1;
-    *d = q1;
+    a = num / denom;
+    q0 += a * q1;
+    if (q0 > MAX_DENOMINATOR) {
+      p0 = p1;
+      q0 = q1;
+      break;
+    }
+    p0 += a * p1;
+    num -= a * denom;
   }
-#else
-  while (*d >= MAX_DENOMINATOR) {
-    *n >>= 1;
-    *d >>= 1;
-  }
-#endif
+  *d = q0;
+  *n = p0 == q0 ? 0 : p0;
+  return p0 == q0;
 }
 
 // Setup Multisynth divider for get correct output freq if fixed PLL = pllfreq
@@ -325,7 +331,7 @@ si5351_set_frequency_fixedpll(uint32_t channel, uint64_t pllfreq, uint32_t freq,
   uint32_t div = pllfreq / freq; // range: 8 ~ 1800 * 128
   uint32_t num = pllfreq % freq;
   uint32_t denom = freq;
-  approximate_fraction(&num, &denom);
+  div += approximate_fraction(&num, &denom);
   si5351_setupMultisynth(channel, div, num, denom, rdiv, chctrl);
 }
 
@@ -336,7 +342,7 @@ static void si5351_setupPLL_freq(uint32_t pllSource, uint64_t pllfreq, uint32_t 
   uint32_t multi = pllfreq / xtal;
   uint32_t num   = pllfreq % xtal;
   uint32_t denom = xtal;
-  approximate_fraction(&num, &denom);
+  multi += approximate_fraction(&num, &denom);
   si5351_setupPLL(pllSource, multi, num, denom);
 }
 

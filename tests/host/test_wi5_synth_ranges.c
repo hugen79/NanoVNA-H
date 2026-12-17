@@ -264,6 +264,63 @@ static void reset_host_state(void) {
   set_mock_snp(NULL);
 }
 
+// Compare against the former single-step continued fraction, using wide
+// intermediates for the reference and allowing 1/1 to carry into P1.
+static void check_fraction(uint32_t n, uint32_t d) {
+  uint32_t num = n, den = d;
+  uint32_t carry = approximate_fraction(&num, &den);
+  CHECK(den && den <= MAX_DENOMINATOR && num < den);
+  if (d <= MAX_DENOMINATOR) {
+    CHECK(!carry && n == num && d == den);
+    return;
+  }
+  uint64_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+  while (d) {
+    uint64_t a = n / d;
+    uint64_t p = p0 + a * p1, q = q0 + a * q1;
+    if (q > MAX_DENOMINATOR) break;
+    p0 = p1; p1 = p;
+    q0 = q1; q1 = q;
+    uint32_t r = n % d;
+    n = d; d = r;
+  }
+  CHECK(den == q1 && num + carry * q1 == p1);
+}
+
+static void test_fraction_and_carry(void) {
+  static const uint32_t limits[] = {
+    1, MAX_DENOMINATOR - 1, MAX_DENOMINATOR, MAX_DENOMINATOR + 1,
+    MAX_DENOMINATOR + 2, XTALFREQ, 2971215073u, UINT32_MAX
+  };
+  for (unsigned i = 0; i < ARRAY_COUNT(limits); ++i) {
+    uint32_t d = limits[i];
+    check_fraction(0, d);
+    check_fraction(d / 2, d);
+    check_fraction(d - 1, d);
+  }
+  check_fraction(1836311903u, 2971215073u); // long Fibonacci sequence
+  uint32_t seed = 0x5351;
+  for (unsigned i = 0; i < 100000; ++i) {
+    seed = seed * 1664525u + 1013904223u;
+    uint32_t d = seed | 1u;
+    seed = seed * 1664525u + 1013904223u;
+    check_fraction(seed % d, d);
+  }
+
+  reset_host_state();
+  si5351_init();
+  // 128 * 832 MHz / 99528972 = 1070 - 40/99528972.
+  si5351_set_frequency_fixedpll(1, 832000000u, 99528972u, 0, 0);
+  const uint8_t ms[] = {0, 1, 0, 2, 46, 0, 0, 0}; // P1=558 P2=0 P3=1
+  CHECK(!memcmp(g_si_regs + SI5351_REG_50_MULTISYNTH1, ms, sizeof(ms)));
+  CHECK(!(g_si_regs[SI5351_REG_17_CLK1_CONTROL] & SI5351_CLK_INTEGER_MODE));
+  // 128 * 182203132 * 4 / 26000001 = 3588 - 4/26000001.
+  config._xtal_freq = 26000001u;
+  si5351_setupPLL_freq(SI5351_REG_PLL_B, 182203132u * 4, 1);
+  const uint8_t pll[] = {0, 1, 0, 12, 4, 0, 0, 0}; // P1=3076 P2=0 P3=1
+  CHECK(!memcmp(g_si_regs + SI5351_REG_PLL_B, pll, sizeof(pll)));
+}
+
 static void test_syn17_band_mode_cache_reset(void) {
   reset_host_state();
   config._band_mode = 0; // H4_SI5351
@@ -603,6 +660,7 @@ static void test_syn19_divzero_guards(void) {
 }
 
 int main(void) {
+  test_fraction_and_carry();
   test_syn17_band_mode_cache_reset();
   test_syn18_fixed_mult_rewrites();
   test_syn19_band_bounds();
