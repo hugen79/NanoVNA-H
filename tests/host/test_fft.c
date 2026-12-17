@@ -9,6 +9,15 @@
 // Two complex impulses have a closed-form DFT at every output bin.
 int main(void) {
   const double tau = 6.2831853071795864769;
+  for (unsigned i = 0; i < FFT_SIZE; ++i) {
+    unsigned reversed = 0;
+    for (unsigned bit = 0; bit < FFT_N; ++bit)
+      reversed = (reversed << 1) | ((i >> bit) & 1U);
+    if (reverse_bits(i, FFT_N) != reversed) {
+      fprintf(stderr, "Bit reversal mismatch at %u\n", i);
+      return EXIT_FAILURE;
+    }
+  }
   for (int inverse = 0; inverse <= 1; inverse++) {
     float data[FFT_SIZE][2] = {{0}};
     data[10][0] = 1.0f;
@@ -18,7 +27,7 @@ int main(void) {
       double phase = (inverse ? tau : -tau) * k / FFT_SIZE;
       double re = cos(10 * phase) - 0.5 * sin(187 * phase);
       double im = sin(10 * phase) + 0.5 * cos(187 * phase);
-      if (fabs(data[k][0] - re) > 2e-5 || fabs(data[k][1] - im) > 2e-5) {
+      if (!(fabs(data[k][0] - re) <= 2e-5 && fabs(data[k][1] - im) <= 2e-5)) {
         fprintf(stderr, "FFT mismatch at bin %d (inverse=%d)\n", k, inverse);
         return EXIT_FAILURE;
       }

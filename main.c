@@ -351,16 +351,10 @@ toggle_sweep(void)
 //       z^n         z    z^2   z^3   z^4    z^5              z^n
 // 1 + ------ = 1 + --- + --- + --- + --- + -----  ...... + ------
 //     (n!)^2        1     4     36   576   14400           (n!)^2
-float bessel_I0_ext(float z) {
-// Set calculated elements count, more size - less error but longer (bigger beta also need more size for less error)
-// Use BESSEL_SIZE = 12 (last used n = 12), use constant size faster then check every time limits in float
-// For beta =  6 and BESSEL_SIZE = 12 max error 4.2e-7
-// For beta = 13 and BESSEL_SIZE = 12 max error 2.5e-4
-#define BESSEL_SIZE     12
-  int i = BESSEL_SIZE - 1;
-  // Precalculated multipliers: 1 / (n!^2)
-  static const float besseli0_k[BESSEL_SIZE - 1] = {
-//  1.0000000000000000000000000000000e+00,    // 1 / ( 1!^2)
+static float bessel_I0_ext(float z) {
+  // Horner evaluation of the degree-12 series, one multiply-add per term.
+  static const float besseli0_k[] = {
+    1.0f, 1.0f,                                // n = 0, 1
     2.5000000000000000000000000000000e-01,    // 1 / ( 2!^2)
     2.7777777777777777777777777777778e-02,    // 1 / ( 3!^2)
     1.7361111111111111111111111111111e-03,    // 1 / ( 4!^2)
@@ -372,14 +366,10 @@ float bessel_I0_ext(float z) {
     7.5940584281266233059295963469979e-14,    // 1 / (10!^2)
     6.2760813455591928148178482206594e-16,    // 1 / (11!^2)
     4.3583898233049950102901723754579e-18,    // 1 / (12!^2)
-//  2.5789288895295828463255457842946e-20,    // 1 / (13!^2)
-//  1.3157800456783585950640539715789e-22,    // 1 / (14!^2)
-//  5.8479113141260382002846843181284e-25,    // 1 / (15!^2)
-//  2.2843403570804836719862048117689e-27,    // 1 / (16!^2)
-//  7.9042918930120542283259682068128e-30,    // 1 / (17!^2)
   };
-  float term = z, ret =  1.0f + z;
-  do {ret += (term*= z) * besseli0_k[BESSEL_SIZE - 1 - i];} while(--i);
+  unsigned i = ARRAY_COUNT(besseli0_k) - 1;
+  float ret = besseli0_k[i];
+  while (i) ret = ret * z + besseli0_k[--i];
   return ret;
 }
 //                        Kaiser window
@@ -399,7 +389,7 @@ float bessel_I0_ext(float z) {
 //      4                     n*n
 // return = bessel_I0_ext(z)
 static float kaiser_window_ext(uint32_t k, uint32_t n, uint16_t beta) {
-  if (beta == 0) return 1.0f;
+  if (beta == 0 || n <= 1) return 1.0f;
   n = n - 1;
   k = k * (n - k) * beta * beta;
   n = n * n;
@@ -508,8 +498,8 @@ transform_domain(uint16_t ch_mask)
       for (i = 1; i < sweep_points; i++)
         tmp[i*2+0]+= tmp[i*2+0-2];
     }
-    // Copy data back
-    memcpy(measured[ch], tmp, sizeof(measured[0]));
+    // Leave samples outside the active grid untouched.
+    memcpy(measured[ch], tmp, sweep_points * sizeof(measured[ch][0]));
   }
 }
 

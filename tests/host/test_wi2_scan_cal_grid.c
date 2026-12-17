@@ -594,7 +594,47 @@ static void test_shell_stimulus_keywords(void) {
   CHECK(frequency0 == 40000000u && frequency1 == 40000000u);
 }
 
+static void test_time_domain_window(void) {
+  // Compare with the same truncation order, evaluated as a double series.
+  for (int i = 0; i <= 4096; ++i) {
+    float z = 42.25f * i / 4096;
+    double sum = 1.0, term = 1.0;
+    for (int n = 1; n <= 12; ++n) {
+      term *= (double)z / (n * n);
+      sum += term;
+    }
+    CHECK(fabs(bessel_I0_ext(z) - sum) <= 1e-6 * sum);
+  }
+
+  // The FFT stub is an identity, so a flat input exposes the normalized window.
+  init_host_firmware_state();
+  const unsigned windows[] = {TD_WINDOW_MINIMUM, TD_WINDOW_NORMAL, TD_WINDOW_MAXIMUM};
+  for (unsigned w = 0; w < ARRAY_COUNT(windows); ++w) {
+    props_mode = DOMAIN_TIME | TD_FUNC_BANDPASS | windows[w];
+    for (int points = 1; points <= 51; points += 50) {
+      sweep_points = points;
+      for (int i = 0; i < points; ++i) {
+        measured[1][i][0] = 1.0f;
+        measured[1][i][1] = -1.0f;
+      }
+      measured[1][points][0] = 123.0f;
+      measured[0][0][0] = 456.0f;
+      transform_domain(SWEEP_CH1_MEASURE);
+      double sum = 0;
+      for (int i = 0; i < points; ++i) {
+        CHECK(measured[1][i][0] == -measured[1][i][1]);
+        CHECK(measured[1][i][0] == measured[1][points - i - 1][0]);
+        sum += measured[1][i][0];
+      }
+      CHECK(fabs(sum - 1.0) < 1e-6);
+      CHECK(measured[1][points][0] == 123.0f && measured[0][0][0] == 456.0f);
+    }
+  }
+  puts("PASS: Kaiser series, normalization and active-grid writeback");
+}
+
 int main(void) {
+  test_time_domain_window();
   test_shell_stimulus_keywords();
   test_syn03_scan_interpolation();
   test_syn04_cal_interpolate_oob();
