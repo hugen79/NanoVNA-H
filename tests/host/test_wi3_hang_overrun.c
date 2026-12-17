@@ -679,6 +679,7 @@ static void test_syn10_cmd_dump(void) {
       char *argv_sel[1] = {arg_sel};
       cmd_dump(1, argv_sel);
 
+      CHECK(dump_buffer == NULL);
       CHECK(dump_len == 0);
       CHECK(wait_count == 0);
       CHECK(g_i2s_callbacks == expected_cbs);
@@ -702,6 +703,12 @@ static void test_syn10_cmd_dump(void) {
       CHECK(parsed == expected_samples);
     }
   }
+
+  reset_host_state();
+  rf_i2c_failed = true;
+  cmd_dump(0, NULL);
+  CHECK(dump_buffer == NULL && dump_len == 0 && wait_count == 0);
+  rf_i2c_failed = false;
 
   // Negative control: pre-fix wait_count = config._bandwidth + 2 leaves dump_len > 0 for bw=0,1
   const uint16_t buggy_bws[] = {0u, 1u};

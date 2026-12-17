@@ -462,7 +462,7 @@ static void test_syn12_search_peak_endpoint(void) {
     measured[1][i][0] = 0.1f + 0.045f * (float)i; // ~ -20 dB rising to 0 dB at index 20
     measured[1][i][1] = 0.0f;
   }
-  memset(measure_memory, 0, sizeof(measure_memory));
+  memset(&measure_memory, 0, sizeof(measure_memory));
   markers[0].enabled = true;
   markers[0].index = 3;
   prepare_filter(0, 0);

@@ -17,7 +17,7 @@ NanoVNA-H4 `TARGET = F303`
 
 
 
-The firmware is tested with current GCC (`arm-none-eabi-gcc` 14.2.1 on this branch) and still builds with the historical `gcc-arm-none-eabi-8-2018-q4-major` release. The F072 target is close to its flash limit; the default build therefore uses `-Os` for storage/UI/FatFs and shell handlers while keeping the measurement and DSP paths at `-O2`.
+Both targets were built with Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). The default build uses `-Os` for storage, UI, USB, serial and common helpers, and for F072 shell handlers. Sweep and DSP code retain `-O2`.
 
 This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The pinned `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and fails to compile; it is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
 
@@ -43,7 +43,7 @@ $ brew install dfu-util
 ### Linux
 
 Download arm cross tools from [here](https://developer.arm.com/tools-and-software/open-source-software/developer-tools/gnu-toolchain/gnu-rm/downloads).
-Any current `arm-none-eabi-gcc` works; the commands below pin the older GCC 8 release for reproducible builds.
+Use `arm-none-eabi-gcc` from your PATH. The commands below show an older GCC 8 installation for reference.
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
@@ -63,6 +63,8 @@ To run the host regression test suite:
 ```
 $ ./tests/host/run.sh
 ```
+
+SD scripts accept CR, LF or CRLF. The loader stops before executing an overlong line (maximum 63 characters in `config.ini`, 127 in browser scripts). Earlier commands remain in effect.
 
 
 

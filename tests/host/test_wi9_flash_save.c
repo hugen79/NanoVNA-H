@@ -632,6 +632,10 @@ static void test_slot_usage(void) {
   snprintf(past_last, sizeof(past_last), "%d", SAVEAREA_MAX);
   char *bad[] = {past_last, "bad", "2junk", "4294967296", "0x", "-1", "0b2", ""};
   reset_all(true);
+  char blank[] = "  ";
+  shell_args[0] = NULL;
+  VNAShell_executeLine(blank);
+  CHECK(g_shell_out[0] == '\0');
   for (unsigned recall = 0; recall < 2; recall++) {
     vna_shellcmd_t cmd = recall ? cmd_recall : cmd_save;
     snprintf(expected, sizeof(expected), "usage: %s 0..%d\r\n", recall ? "recall" : "save", SAVEAREA_MAX - 1);

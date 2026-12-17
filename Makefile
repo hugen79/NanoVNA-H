@@ -11,12 +11,7 @@ endif
 
 # Compiler options here.
 ifeq ($(USE_OPT),)
- ifeq ($(TARGET),F303)
 USE_OPT = -O2 -fno-inline-small-functions -ggdb -fomit-frame-pointer -falign-functions=16 --specs=nano.specs -fstack-usage -std=c11
-#USE_OPT+=-fstack-protector-strong
- else
-USE_OPT = -O2 -fno-inline-small-functions -ggdb -fomit-frame-pointer -falign-functions=16 --specs=nano.specs -fstack-usage -std=c11
- endif
 endif
 # additional options, use math optimisations
 USE_OPT+= -ffast-math -fsingle-precision-constant
@@ -293,7 +288,8 @@ else
 endif
 
 # Keep the hot RF/DSP/sweep/plot paths at -O2 while storage and UI code use -Os.
-COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o)
+COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o \
+             common.o usbcfg.o hal_usb.o hal_serial_usb.o hal_serial.o hal_usb_lld.o)
 $(COLD_OBJS): COPT += -Os
 
 # Fail the build if spi_buffer slips off 4-byte alignment under -Os or future linker changes

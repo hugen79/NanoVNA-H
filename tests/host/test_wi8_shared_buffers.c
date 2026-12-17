@@ -409,6 +409,23 @@ static void test_syn23_script_draw_isolation(void) {
   CHECK(frequency0 == 5000000u && frequency1 == 55000000u);
   CHECK(memcmp((uint8_t *)fs_file, fs_sentinel, sizeof(fs_sentinel)) == 0);
 
+  // A command can straddle two reads, but cannot exceed its line buffer.
+  char script_edge[300];
+  memset(script_edge, '\n', 253);
+  strcpy(script_edge + 253, "power 1");
+  sd_load_text(script_edge);
+  CHECK(load_cmd(fs_file, &fno, FMT_CMD_FILE) == NULL);
+  CHECK(current_props._power == 1);
+  memset(script_edge, ' ', 128);
+  memcpy(script_edge, "power 3", 7);
+  script_edge[128] = 0;
+  sd_load_text(script_edge);
+  CHECK(load_cmd(fs_file, &fno, FMT_CMD_FILE) != NULL);
+  CHECK(current_props._power == 1);
+  script_edge[64] = 0;
+  sd_load_text(script_edge);
+  CHECK(!sd_card_load_config() && current_props._power == 1);
+
   // Read error propagates cleanly from load_cmd
   sd_load_text("power 1\n");
   g_sd_read_res = FR_DISK_ERR;

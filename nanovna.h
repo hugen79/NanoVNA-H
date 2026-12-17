@@ -189,7 +189,7 @@
 #else
 #define FREQUENCY_THRESHOLD      290000110U
 #endif
-// PROVISIONAL (NANOVNAH-16, open to owner override):
+// Harmonic threshold bounds:
 // Lower bound (>= 257,142,858 Hz -> 260 MHz) preserves monotone reachability of
 // all rows in H4_SI5351 (7*T > 1800 MHz, 5*T > 1200 MHz, 3*T > 600 MHz) and
 // 36H/37H up to 2 GHz. Upper bound caps PLLB at the shipped proven default
@@ -1332,10 +1332,13 @@ void lcd_vector_draw(int x, int y, const vector_data *v);
 uint32_t lcd_send_register(uint8_t cmd, uint8_t len, const uint8_t *data);
 void     lcd_set_flip(bool flip);
 
-// SD Card support, discio functions for FatFS lib implemented in ili9341.c
+// SD card support. The FatFs disk interface is implemented in lcd.c.
 #ifdef  __USE_SD_CARD__
-#include "../FatFs/ff.h"
-#include "../FatFs/diskio.h"
+#include "FatFs/ff.h"
+#include "FatFs/diskio.h"
+#ifdef __SD_CARD_LOAD__
+bool sd_run_script(FIL *file, unsigned line_size);
+#endif
 
 // Buffers for SD card use spi_buffer
 #if SPI_BUFFER_SIZE < 2048

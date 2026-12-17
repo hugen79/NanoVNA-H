@@ -1304,6 +1304,8 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 #ifdef ENABLED_DUMP_COMMAND
 VNA_SHELL_FUNCTION(cmd_dump)
 {
+  tlv320aic3204_select(0);
+  if (shell_i2c_error()) return;
   int i, j;
   audio_sample_t dump[96*2];
   dump_buffer = dump;
@@ -1312,11 +1314,10 @@ VNA_SHELL_FUNCTION(cmd_dump)
   if (argc == 1)
     dump_selection = my_atoi(argv[0]) == 1 ? 0 : 1;
 
-  tlv320aic3204_select(0);
-  if (shell_i2c_error()) return;
   DSP_START(DELAY_SWEEP_START);
   wait_count = ARRAY_COUNT(dump) / (AUDIO_BUFFER_LEN / 2);
   while (dump_len > 0) {__WFI();}
+  dump_buffer = NULL;
   for (i = 0, j = 0; i < len; i++) {
     shell_printf("%6d ", dump[i]);
     if (++j == 12) {
@@ -2502,18 +2503,6 @@ set_domain_mode(int mode) // accept DOMAIN_FREQ or DOMAIN_TIME
   }
 }
 
-static inline void
-set_timedomain_func(uint32_t func) // accept TD_FUNC_LOWPASS_IMPULSE, TD_FUNC_LOWPASS_STEP or TD_FUNC_BANDPASS
-{
-  props_mode = (props_mode & ~TD_FUNC) | func;
-}
-
-static inline void
-set_timedomain_window(uint32_t func) // accept TD_WINDOW_MINIMUM/TD_WINDOW_NORMAL/TD_WINDOW_MAXIMUM
-{
-  props_mode = (props_mode & ~TD_WINDOW) | func;
-}
-
 VNA_SHELL_FUNCTION(cmd_transform)
 {
   int i;
@@ -3366,7 +3355,7 @@ static void VNAShell_executeLine(char *line)
     } else
       scp->sc_function(shell_nargs - 1, &shell_args[1]);
 //  DEBUG_LOG(10, "ok");
-  } else if (**shell_args) // unknown command (not empty), ignore <CR>
+  } else if (shell_nargs && shell_nargs <= ARRAY_COUNT(shell_args) && *shell_args[0])
     shell_printf("%s?" VNA_SHELL_NEWLINE_STR, shell_args[0]);
 }
 
@@ -3383,47 +3372,45 @@ void VNAShell_executeCMDLine(char *line) {
 #ifndef __USE_SD_CARD__
 #error "Need enable SD card support __USE_SD_CARD__ in nanovna.h, for use __SD_CARD_LOAD__"
 #endif
-bool sd_card_load_config(void){
-  // Mount card
-  if (f_mount(fs_volume, "", 1) != FR_OK)
-    return FALSE;
-
-  if (f_open(fs_file, "config.ini", FA_OPEN_EXISTING | FA_READ) != FR_OK)
-    return FALSE;
-
-  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
-                     sizeof(FATFS) + sizeof(FIL) + 512U + VNA_SHELL_MAX_LENGTH + 2048U,
-                 "spi_buffer too small to isolate sd_card_load_config from draw region");
-  char *buf  = ((char *)fs_file) - 512;
-  char *line = buf - VNA_SHELL_MAX_LENGTH;
-  UINT size = 0;
-  FRESULT res;
-
-  uint16_t j = 0, i;
-  while ((res = f_read(fs_file, buf, 512, &size)) == FR_OK && size > 0) {
-    i = 0;
-    while (i < size) {
-      uint8_t c = buf[i++];
-      // New line (CR, LF, or CRLF)
+// Both script sources use scratch space between LCD drawing and FatFs.
+bool sd_run_script(FIL *file, unsigned line_size) {
+  enum { CHUNK = 256, MAX_LINE = 128 };
+  _Static_assert(sizeof(spi_buffer) >= sizeof(FATFS) + sizeof(FIL) + CHUNK + MAX_LINE + 2048U,
+                 "SD script overlaps display workspace");
+  if (line_size < 2 || line_size > MAX_LINE) return false;
+  char *line = (char *)fs_file - MAX_LINE;
+  char *buf = line - CHUNK;
+  UINT size;
+  unsigned used = 0;
+  for (;;) {
+    if (f_read(file, buf, CHUNK, &size) != FR_OK) return false;
+    if (!size) break;
+    for (UINT i = 0; i < size; ++i) {
+      uint8_t c = buf[i];
       if (c == '\r' || c == '\n') {
-        if (j == 0) continue;
-        line[j] = 0; j = 0;
+        if (!used) continue;
+        line[used] = 0;
         VNAShell_executeCMDLine(line);
-        continue;
+        used = 0;
+      } else if (c >= 0x20) {
+        // Never execute a truncated command.
+        if (used == line_size - 1) return false;
+        line[used++] = c;
       }
-      // Others (skip)
-      if (c < 0x20) continue;
-      // Store
-      if (j < VNA_SHELL_MAX_LENGTH - 1)
-        line[j++] = (char)c;
     }
   }
-  if (res == FR_OK && j > 0) {
-    line[j] = 0;
+  if (used) {
+    line[used] = 0;
     VNAShell_executeCMDLine(line);
   }
-  FRESULT close_result = f_close(fs_file);
-  return res == FR_OK && close_result == FR_OK;
+  return true;
+}
+
+bool sd_card_load_config(void) {
+  if (f_mount(fs_volume, "", 1) != FR_OK || f_open(fs_file, "config.ini", FA_READ) != FR_OK)
+    return false;
+  bool ok = sd_run_script(fs_file, VNA_SHELL_MAX_LENGTH);
+  return f_close(fs_file) == FR_OK && ok;
 }
 #endif
 

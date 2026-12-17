@@ -1799,35 +1799,7 @@ static FILE_SAVE_CALLBACK(save_bin) {
 static FILE_LOAD_CALLBACK(load_cmd) {
   (void)fno;
   (void)format;
-  UINT size, i, j = 0;
-  FRESULT res;
-  const int buffer_size = 256;
-  const int line_size = 128;
-  // Keep the script reader above the drawing region and below the FatFs objects.
-  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
-                     sizeof(FATFS) + sizeof(FIL) + 256U + 128U + 2048U,
-                 "spi_buffer too small to isolate load_cmd from draw region");
-  char *buf_8 = ((char *)fs_file) - buffer_size - line_size;
-  char *line  = buf_8 + buffer_size;
-  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
-    for (i = 0; i < size; i++) {
-      uint8_t c = buf_8[i];
-      if (c == '\r' || c == '\n') {                // CR, LF, or CRLF
-        if (j == 0) continue;
-        line[j] = 0; j = 0;
-        VNAShell_executeCMDLine(line);
-      }
-      else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size - 1) line[j++] = (char)c; // Store
-    }
-  }
-  if (res != FR_OK)
-    return "Read err";
-  if (j > 0) {
-    line[j] = 0;
-    VNAShell_executeCMDLine(line);
-  }
-  return NULL;
+  return sd_run_script(f, 128) ? NULL : "Script error";
 }
 #endif
 
@@ -2190,7 +2162,7 @@ const menuitem_t menu_transform[] = {
   { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_STEP,    "LOW PASS\nSTEP",     menu_transform_filter_acb },
   { MT_ADV_CALLBACK, TD_FUNC_BANDPASS,        "BANDPASS",           menu_transform_filter_acb },
   { MT_ADV_CALLBACK, 0,                       "WINDOW\n " R_LINK_COLOR "%s", menu_transform_window_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2357,7 +2329,7 @@ const menuitem_t menu_measure_lc[] = {
 const menuitem_t menu_measure_cable[] = {
   { MT_ADV_CALLBACK, MEASURE_NONE,        "OFF",                menu_measure_acb },
   { MT_ADV_CALLBACK, MEASURE_S11_CABLE,   "CABLE\n (S11)",      menu_measure_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_ADV_CALLBACK, KM_ACTUAL_CABLE_LEN, "CABLE LENGTH",       menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
@@ -2562,7 +2534,7 @@ const menuitem_t menu_config[] = {
 #endif
   { MT_CALLBACK,    MENU_CONFIG_VERSION, "VERSION",       menu_config_cb },
 #ifdef __LCD_BRIGHTNESS__
-  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%%%", menu_brightness_acb },
+  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%", menu_brightness_acb },
 #endif
 #ifdef __USE_RTC__
   { MT_SUBMENU,                       0, "DATE/TIME",     menu_rtc },

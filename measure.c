@@ -116,7 +116,7 @@ typedef union {
 } measure_memory_t;
 
 // Memory for measure cache data (exact union size = 76 B on 32-bit ARM targets)
-static _Alignas(measure_memory_t) uint8_t measure_memory[sizeof(measure_memory_t)];
+static measure_memory_t measure_memory;
 
 // Measure math functions
 // quadratic function solver
@@ -295,10 +295,7 @@ void linear_regression(int N, get_value_t getx, get_value_t gety, float *result)
 
 #ifdef __USE_LC_MATCHING__
 // Size = 60 bytes
-static lc_match_array_t *lc_match_array = (lc_match_array_t *)measure_memory;
-_Static_assert(sizeof(measure_memory) >= sizeof(lc_match_array_t) &&
-               _Alignof(measure_memory) >= _Alignof(lc_match_array_t),
-               "measure_memory too small or underaligned for lc_match_array_t");
+static lc_match_array_t *const lc_match_array = &measure_memory.lc_match;
 
 // Calculate two solutions for ZL where (R + X * X / R) > R0
 static void lc_match_calc_hi(float R0, float RL, float XL, t_lc_match *matches) {
@@ -447,10 +444,7 @@ static void draw_lc_match(int xp, int yp) {
 #endif // __USE_LC_MATCHING__
 
 #ifdef __S21_MEASURE__
-static s21_analysis_t *s21_measure = (s21_analysis_t *)measure_memory;
-_Static_assert(sizeof(measure_memory) >= sizeof(s21_analysis_t) &&
-               _Alignof(measure_memory) >= _Alignof(s21_analysis_t),
-               "measure_memory too small or underaligned for s21_analysis_t");
+static s21_analysis_t *const s21_measure = &measure_memory.s21_analysis;
 
 static float s21pow2(uint16_t i) {
   const float re = measured[1][i][0]; // S21 real
@@ -596,10 +590,7 @@ static void prepare_series(uint8_t type, uint8_t update_mask) {
 }
 
 static const float filter_att[_end] = {3.0f    , 6.0f, 10.0f, 20.0f/*, 60.0f*/};
-static s21_filter_measure_t *s21_filter = (s21_filter_measure_t *)measure_memory;
-_Static_assert(sizeof(measure_memory) >= sizeof(s21_filter_measure_t) &&
-               _Alignof(measure_memory) >= _Alignof(s21_filter_measure_t),
-               "measure_memory too small or underaligned for s21_filter_measure_t");
+static s21_filter_measure_t *const s21_filter = &measure_memory.s21_filter;
 
 static void draw_s21_pass(int xp, int yp, s21_pass *p, const char *name) {
   cell_printf(xp, yp, name);
@@ -691,10 +682,7 @@ static void prepare_filter(uint8_t type, uint8_t update_mask) {
 #endif // __S21_MEASURE__
 
 #ifdef __S11_CABLE_MEASURE__
-static s11_cable_measure_t *s11_cable = (s11_cable_measure_t *)measure_memory;
-_Static_assert(sizeof(measure_memory) >= sizeof(s11_cable_measure_t) &&
-               _Alignof(measure_memory) >= _Alignof(s11_cable_measure_t),
-               "measure_memory too small or underaligned for s11_cable_measure_t");
+static s11_cable_measure_t *const s11_cable = &measure_memory.s11_cable;
 float real_cable_len = 0.0f;
 
 static float s11imag(uint16_t i) {
@@ -766,10 +754,7 @@ static void prepare_s11_cable(uint8_t type, uint8_t update_mask) {
 #endif // __S11_CABLE_MEASURE__
 
 #ifdef __S11_RESONANCE_MEASURE__
-static s11_resonance_measure_t *s11_resonance = (s11_resonance_measure_t *)measure_memory;
-_Static_assert(sizeof(measure_memory) >= sizeof(s11_resonance_measure_t) &&
-               _Alignof(measure_memory) >= _Alignof(s11_resonance_measure_t),
-               "measure_memory too small or underaligned for s11_resonance_measure_t");
+static s11_resonance_measure_t *const s11_resonance = &measure_memory.s11_resonance;
 
 
 static float s11_resonance_value(uint16_t i) {
