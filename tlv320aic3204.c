@@ -126,10 +126,10 @@
 #define REG_27     (REG_27_DATA_16 | REG_27_INTERFACE_DSP | REG_27_WCLK_OUT | REG_27_BCLK_OUT)
 #define REG_30(n)  (0x80 + ((n)*sizeof(int16_t)/sizeof(audio_sample_t)))
 
+static const uint8_t reset_codec[] = {0x00, 0x00, 0x01, 0x01}; // Page 0, software reset
+
 static const uint8_t conf_data[] = {
 // reg, data,     // PLL clock config
-  0x00, 0x00,     // Initialize to Page 0
-  0x01, 0x01,     // Initialize the device through software reset
 //=======================================================
 // Configure PLL clock
 //            PLL_CLKIN * R * J.D
@@ -334,7 +334,7 @@ static const uint8_t conf_data_ch1_select[] = {
 static void
 tlv320aic3204_bulk_write(const uint8_t *buf, int len)
 {
-  i2c_transfer(AIC3204_ADDR, buf, len);
+  rf_i2c_write(AIC3204_ADDR, buf, len);
 }
 
 #if 0
@@ -357,8 +357,11 @@ tlv320aic3204_config(const uint8_t *data, int len)
 
 void tlv320aic3204_init(void)
 {
+  tlv320aic3204_config(reset_codec, sizeof(reset_codec)/2);
+  if (rf_i2c_failed) return;
+  // TI SLAA404C, section 3: allow at least 1 ms after software reset.
+  chThdSleep(MS2ST(1) + 1);
   tlv320aic3204_config(conf_data, sizeof(conf_data)/2);
-//  wait_ms(40);
   tlv320aic3204_config(conf_data_unmute, sizeof(conf_data_unmute)/2);
 }
 

@@ -86,6 +86,14 @@ void i2c_set_timings(uint32_t timings);
 bool i2c_transfer(uint8_t addr, const uint8_t *w, size_t wn);
 bool i2c_receive(uint8_t addr, const uint8_t *w, size_t wn, uint8_t *r, size_t rn);
 
+// A failed write invalidates the RF chain until the sweep owner reinitializes
+// both devices. Skip the rest of a partially applied register sequence.
+extern volatile bool rf_i2c_failed;
+static inline void rf_i2c_write(uint8_t addr, const uint8_t *data, size_t size) {
+  if (!rf_i2c_failed && !i2c_transfer(addr, data, size))
+    rf_i2c_failed = true;
+}
+
 /*
  * rtc.c
  */
@@ -129,7 +137,7 @@ float rtc_get_cal(void);
  * Backup
  */
 #ifdef __USE_BACKUP__
-inline uint32_t get_backup_data32(uint16_t id) {
+static inline uint32_t get_backup_data32(uint16_t id) {
   switch (id) {
     case 0: return RTC->BKP0R;
     case 1: return RTC->BKP1R;
@@ -139,7 +147,7 @@ inline uint32_t get_backup_data32(uint16_t id) {
   }
   return 0;
 }
-inline void set_backup_data32(uint16_t id, uint32_t data) {
+static inline void set_backup_data32(uint16_t id, uint32_t data) {
   switch (id) {
     case 0: RTC->BKP0R = data; break;
     case 1: RTC->BKP1R = data; break;
@@ -322,5 +330,5 @@ void ext_channel_enable(uint16_t channel, uint16_t mode);
 // Run TIM3 as ms timer counter
 void initTimers(void);
 void startTimer(TIM_TypeDef *timer, uint32_t period);
-inline uint32_t getCounter(TIM_TypeDef *timer) {return timer->CNT;}
+static inline uint32_t getCounter(TIM_TypeDef *timer) {return timer->CNT;}
 #endif

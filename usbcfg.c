@@ -202,28 +202,35 @@ static const USBDescriptor vcom_strings[] = {
 // Use unique serial string generated from MCU id
 #define UID_RADIX                5                 // Radix conversion constant (5 bit, use 0..9 and A..V)
 #define USB_SERIAL_STRING_SIZE  (64 / UID_RADIX)   // Result string size
-USBDescriptor *getSerialStringDescriptor(void) {
-  uint16_t i;
-  uint16_t *buf    = ((uint16_t *)&spi_buffer[ARRAY_COUNT(spi_buffer)]) - USB_SERIAL_STRING_SIZE - 4; // 16 byte align
-  USBDescriptor *d = ((USBDescriptor *)buf) - 1;
-  uint32_t id0 = *(uint32_t *)0x1FFFF7AC; // MCU id0 address
-  uint32_t id1 = *(uint32_t *)0x1FFFF7B0; // MCU id1 address
-  uint32_t id2 = *(uint32_t *)0x1FFFF7B4; // MCU id2 address
-  uint64_t uid = id1;
-  id0+= id2;
-  uid|= id0 | (uid<<32);                  // generate unique 64bit ID
+#ifndef STM32_MCU_UID_BASE
+#define STM32_MCU_UID_BASE      ((uintptr_t)0x1FFFF7ACU)
+#endif
+static uint16_t usb_serial_str[1 + USB_SERIAL_STRING_SIZE];
+static const USBDescriptor usb_serial_descriptor = {
+  sizeof(usb_serial_str),
+  (const uint8_t *)usb_serial_str
+};
+
+static const USBDescriptor *getSerialStringDescriptor(void) {
+  const volatile uint32_t *mcu_id = (const volatile uint32_t *)STM32_MCU_UID_BASE;
+  uint32_t id0 = mcu_id[0];
+  uint32_t id1 = mcu_id[1];
+  uint32_t id2 = mcu_id[2];
+  // Mix all three 32-bit UID words without bitwise OR masking
+  uint32_t lo = id0 ^ (id2 * 0x9E3779B1U);
+  uint32_t hi = id1 ^ ((id2 << 16) | (id2 >> 16)) ^ (id0 * 0x85EBCA77U);
+  lo ^= hi >> 13;
+  hi += lo * 0xC2B2AE3DU;
+  lo ^= hi >> 11;
+  uint64_t uid = ((uint64_t)hi << 32) | lo;
   // Prepare serial string descriptor from 64 bit ID
-  for(i = 1; i < USB_SERIAL_STRING_SIZE + 1; i++) {
-    uint16_t c = uid & ((1<<UID_RADIX) - 1);
-    buf[i] = c + (c < 0x0A ? '0' : 'A' - 0x0A);
-    uid>>= UID_RADIX;
+  usb_serial_str[0] = (uint16_t)(sizeof(usb_serial_str) | (USB_DESCRIPTOR_STRING << 8));
+  for (uint16_t i = 1; i <= USB_SERIAL_STRING_SIZE; i++) {
+    uint16_t c = (uint16_t)(uid & ((1U << UID_RADIX) - 1U));
+    usb_serial_str[i] = (uint16_t)(c + (c < 0x0A ? '0' : 'A' - 0x0A));
+    uid >>= UID_RADIX;
   }
-  uint16_t size = i * sizeof(uint16_t);
-  buf[0] = size | (USB_DESCRIPTOR_STRING << 8);
-  // Generate USBDescriptor structure
-  d->ud_size   = size;
-  d->ud_string = (uint8_t *)buf;
-  return d;
+  return &usb_serial_descriptor;
 }
 #endif
 

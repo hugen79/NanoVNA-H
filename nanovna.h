@@ -335,8 +335,9 @@ static inline bool cal_can_apply(uint16_t status) {
 #define FFT_SIZE   512
 #endif
 
-void cal_collect(uint16_t type);
+bool cal_collect(uint16_t type);
 void cal_done(void);
+#define ACQUISITION_UNAVAILABLE "Acquisition unavailable"
 void cal_eterm_defaults(void);
 
 enum stimulus_type {
@@ -369,8 +370,8 @@ int parse_line(char *line, char* args[], int max_cnt);
 void swap_bytes(uint16_t *buf, int size);
 int packbits(char *source, char *dest, int size);
 void _delay_8t(uint32_t cycles);
-inline void delayMicroseconds(uint32_t us) {_delay_8t(us*STM32_CORE_CLOCK/8);}
-inline void delayMilliseconds(uint32_t ms) {_delay_8t(ms*125*STM32_CORE_CLOCK);}
+static inline void delayMicroseconds(uint32_t us) {_delay_8t(us*STM32_CORE_CLOCK/8);}
+static inline void delayMilliseconds(uint32_t ms) {_delay_8t(ms*125*STM32_CORE_CLOCK);}
 
 void pause_sweep(void);
 void toggle_sweep(void);
@@ -410,7 +411,7 @@ void send_region(remote_region_t *rd, uint8_t * buf, uint16_t size);
 #define SWEEP_UI_MODE 0x80
 
 extern  uint8_t sweep_mode;
-extern const char *info_about[];
+extern const char *const info_about[];
 
 /*
  * Measure timings for si5351 generator, after ready
@@ -1405,7 +1406,7 @@ extern uint16_t lastsaveid;
 #define DIGIT_SEPARATOR      '.'
 #endif
 
-inline freq_t
+static inline freq_t
 get_sweep_frequency(uint16_t type)
 {
   switch (type) {

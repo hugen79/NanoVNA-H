@@ -3,6 +3,7 @@
 #include <stdlib.h>
 
 #define __FPU_USED 0
+#include "hal.h"
 #include "../../vna_math.c"
 
 // Two complex impulses have a closed-form DFT at every output bin.

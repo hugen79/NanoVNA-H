@@ -131,14 +131,16 @@ uint8_t sweep_mode = SWEEP_ENABLE;
 static uint16_t pre_scan_sweep_points = POINTS_COUNT_DEFAULT;
 // current sweep point (used for continue sweep if user break)
 static uint16_t p_sweep = 0;
+volatile bool rf_i2c_failed;
 // Sweep measured data
 float measured[2][SWEEP_POINTS_MAX][2];
 
-#undef VERSION
+#ifndef VERSION
 #define VERSION "1.2.50"
+#endif
 
 // Version text, displayed in Config->Version menu, also send by info command
-const char *info_about[]={
+const char *const info_about[]={
   "Board: " BOARD_NAME,
   "2019-2026 Copyright NanoVNA.com",
   "based on  @DiSlord @edy555 ... source",
@@ -233,7 +235,20 @@ static inline void thread1_loop_step(void)
 {
   bool completed = false;
   uint16_t mask = get_sweep_mask();
-  if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
+  if (rf_i2c_failed) {
+    // Reinitialize the RF chain after an I2C error. The synthesizer also
+    // supplies the codec clock, so both devices must be restored.
+    rf_i2c_failed = false;
+    i2c_set_timings(STM32_I2C_INIT_T);
+    si5351_init();
+    tlv320aic3204_init();
+    if (!rf_i2c_failed)
+      chThdSleepMilliseconds(200);
+    i2c_set_timings(STM32_I2C_TIMINGR);
+    if (!rf_i2c_failed && !(sweep_mode & SWEEP_ENABLE))
+      si5351_set_power(current_props._power);
+    chThdSleepMilliseconds(10);
+  } else if (sweep_mode&(SWEEP_ENABLE|SWEEP_ONCE)) {
     completed = sweep(true, mask);
     sweep_mode&=~SWEEP_ONCE;
   } else {
@@ -563,12 +578,17 @@ VNA_SHELL_FUNCTION(cmd_reset)
   NVIC_SystemReset();
 }
 
+static void shell_usage_current(const char *usage, uint32_t current)
+{
+  shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
+               "current: %u" VNA_SHELL_NEWLINE_STR, usage, current);
+}
+
 #ifdef __USE_SMOOTH__
 VNA_SHELL_FUNCTION(cmd_smooth)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "smooth {0-8}", smooth_factor);
+    shell_usage_current("smooth {0-8}", smooth_factor);
     return;
   }
   set_smooth_factor(my_atoui(argv[0]));
@@ -642,13 +662,17 @@ VNA_SHELL_FUNCTION(cmd_config) {
 VNA_SHELL_FUNCTION(cmd_offset)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "offset {frequency offset(Hz)}", IF_OFFSET);
+    shell_usage_current("offset {frequency offset(Hz)}", IF_OFFSET);
     return;
   }
   si5351_set_frequency_offset(my_atoi(argv[0]));
 }
 #endif
+
+static bool shell_i2c_error(void) {
+  if (rf_i2c_failed) shell_printf("err: i2c" VNA_SHELL_NEWLINE_STR);
+  return rf_i2c_failed;
+}
 
 VNA_SHELL_FUNCTION(cmd_freq)
 {
@@ -659,13 +683,13 @@ VNA_SHELL_FUNCTION(cmd_freq)
   uint32_t freq = my_atoui(argv[0]);
   pause_sweep();
   set_frequency(freq);
+  shell_i2c_error();
   return;
 }
 
 void set_power(uint8_t value){
   request_to_redraw(REDRAW_CAL_STATUS);
   if (value > SI5351_CLK_DRIVE_STRENGTH_8MA) value = SI5351_CLK_DRIVE_STRENGTH_AUTO;
-  if (current_props._power == value) return;
   current_props._power = value;
   // Update power if pause, need for generation in CW mode
   if (!(sweep_mode&SWEEP_ENABLE)) si5351_set_power(value);
@@ -679,6 +703,7 @@ VNA_SHELL_FUNCTION(cmd_power)
     return;
   }
   set_power(my_atoi(argv[0]));
+  shell_i2c_error();
 }
 
 #ifdef __USE_RTC__
@@ -722,8 +747,7 @@ usage:
 VNA_SHELL_FUNCTION(cmd_dac)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "dac {value(0-4095)}", config._dac_value);
+    shell_usage_current("dac {value(0-4095)}", config._dac_value);
     return;
   }
   dac_setvalue_ch2(my_atoui(argv[0])&0xFFF);
@@ -734,8 +758,7 @@ VNA_SHELL_FUNCTION(cmd_threshold)
 {
   uint32_t value;
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
+    shell_usage_current("threshold {frequency in harmonic mode}", config._harmonic_freq_threshold);
     return;
   }
   value = clamp_harmonic_threshold(my_atoui(argv[0]));
@@ -1179,6 +1202,8 @@ static void applyOffset(float data[2], float offset){
 // main loop for measurement
 static bool sweep(bool break_on_operation, uint16_t mask)
 {
+  if (rf_i2c_failed)
+    return false;
   if (p_sweep>=sweep_points || break_on_operation == false) RESET_SWEEP;
   if (break_on_operation && mask == 0)
     return false;
@@ -1205,6 +1230,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
     // CH0:REFLECTION, reset and begin measure
     if (mask & SWEEP_CH0_MEASURE) {
       tlv320aic3204_select(0);
+      if (rf_i2c_failed) break;
       DSP_START(delay+st_delay);
       delay = DELAY_CHANNEL_CHANGE;
       // Get calibration data
@@ -1221,6 +1247,7 @@ static bool sweep(bool break_on_operation, uint16_t mask)
     // CH1:TRANSMISSION, reset and begin measure
     if (mask & SWEEP_CH1_MEASURE) {
       tlv320aic3204_select(1);
+      if (rf_i2c_failed) break;
       DSP_START(delay+st_delay);
       // Get calibration data, only if not do this in 0 channel wait
       if ((mask & SWEEP_APPLY_CALIBRATION) && !(mask & SWEEP_CH0_MEASURE))
@@ -1269,6 +1296,8 @@ static bool sweep(bool break_on_operation, uint16_t mask)
 //  STOP_PROFILE;
   // blink LED while scanning
   palSetPad(GPIOC, GPIOC_LED);
+  if (rf_i2c_failed)
+    p_sweep = 0;
   return p_sweep == sweep_points;
 }
 
@@ -1284,6 +1313,7 @@ VNA_SHELL_FUNCTION(cmd_dump)
     dump_selection = my_atoi(argv[0]) == 1 ? 0 : 1;
 
   tlv320aic3204_select(0);
+  if (shell_i2c_error()) return;
   DSP_START(DELAY_SWEEP_START);
   wait_count = ARRAY_COUNT(dump) / (AUDIO_BUFFER_LEN / 2);
   while (dump_len > 0) {__WFI();}
@@ -1310,6 +1340,7 @@ VNA_SHELL_FUNCTION(cmd_gain)
   if (argc == 3)
     rvalue = my_atoui(argv[1]);
   tlv320aic3204_set_gain(lvalue, rvalue);
+  shell_i2c_error();
 }
 #endif
 
@@ -1483,8 +1514,11 @@ VNA_SHELL_FUNCTION(cmd_scan)
   }
   sweep_points = points;
   set_frequencies(start, stop, points);
-  if (sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE))
-    sweep(false, sweep_ch);
+  if ((sweep_ch & (SWEEP_CH0_MEASURE|SWEEP_CH1_MEASURE)) && !sweep(false, sweep_ch)) {
+    shell_i2c_error();
+    pause_sweep();
+    return;
+  }
   pause_sweep();
   // Output data after if set (faster data receive)
   if (mask) {
@@ -1519,8 +1553,7 @@ VNA_SHELL_FUNCTION(cmd_scan_bin)
 VNA_SHELL_FUNCTION(cmd_tcxo)
 {
   if (argc != 1) {
-    shell_printf("usage: %s" VNA_SHELL_NEWLINE_STR \
-                 "current: %u" VNA_SHELL_NEWLINE_STR, "tcxo {TCXO frequency(Hz)}", config._xtal_freq);
+    shell_usage_current("tcxo {TCXO frequency(Hz)}", config._xtal_freq);
     return;
   }
   si5351_set_tcxo(my_atoui(argv[0]));
@@ -1918,7 +1951,7 @@ static void apply_CH1_error_term(float data[4], float c_data[CAL_TYPE_COUNT][2])
 }
 }
 
-void
+bool
 cal_collect(uint16_t type)
 {
   uint16_t dst, src;
@@ -1936,21 +1969,10 @@ cal_collect(uint16_t type)
     [CAL_THRU] = {CALSTAT_THRU,  ~(           CALSTAT_ET|CALSTAT_APPLY), CAL_THRU,  1}, // Reset Et state
     [CAL_ISOLN]= {CALSTAT_ISOLN, ~(                      CALSTAT_APPLY), CAL_ISOLN, 1},
   };
-  if (type >= ARRAY_COUNT(calibration_set)) return;
+  if (type >= ARRAY_COUNT(calibration_set)) return false;
 
   restore_sweep_grid();
 
-  // reset old calibration if frequency range/points not some
-  if (needInterpolate(frequency0, frequency1, sweep_points)){
-    cal_status = 0;
-    cal_frequency0 = frequency0;
-    cal_frequency1 = frequency1;
-    cal_sweep_points = sweep_points;
-  }
-  cal_power = current_props._power;
-
-  cal_status&=calibration_set[type].clr_flag;
-  cal_status|=calibration_set[type].set_flag;
   dst = calibration_set[type].dst;
   src = calibration_set[type].src;
 
@@ -1966,29 +1988,27 @@ cal_collect(uint16_t type)
 //  if (electrical_delayS11) mask|= SWEEP_APPLY_EDELAY_S11;
 //  if (electrical_delayS21) mask|= SWEEP_APPLY_EDELAY_S21;
   // Measure calibration data
-  sweep(false, mask);
+  if (!sweep(false, mask)) {
+    config._bandwidth = bw;
+    return false;
+  }
+  // reset old calibration if frequency range/points not some
+  if (needInterpolate(frequency0, frequency1, sweep_points)){
+    cal_status = 0;
+    cal_frequency0 = frequency0;
+    cal_frequency1 = frequency1;
+    cal_sweep_points = sweep_points;
+  }
+  cal_power = current_props._power;
+
+  cal_status&=calibration_set[type].clr_flag;
+  cal_status|=calibration_set[type].set_flag;
   // Copy calibration data
   memcpy(cal_data[dst], measured[src], sizeof measured[0]);
 
-  // Made average if need
-  int count = 1, i, j;
-  for (i = 1; i < count; i ++){
-    sweep(false, (src == 0) ? SWEEP_CH0_MEASURE : SWEEP_CH1_MEASURE);
-    for (j = 0; j < cal_sweep_points; j++){
-      cal_data[dst][j][0]+=measured[src][j][0];
-      cal_data[dst][j][1]+=measured[src][j][1];
-    }
-  }
-  if (i != 1){
-    float k = 1.0f / i;
-    for (j = 0; j < cal_sweep_points; j++){
-      cal_data[dst][j][0]*= k;
-      cal_data[dst][j][1]*= k;
-    }
-  }
-
   config._bandwidth = bw;          // restore
   request_to_redraw(REDRAW_CAL_STATUS);
+  return true;
 }
 
 void
@@ -2118,21 +2138,15 @@ VNA_SHELL_FUNCTION(cmd_cal)
   request_to_redraw(REDRAW_CAL_STATUS);
   //                                     0    1     2    3     4    5  6   7     8
   static const char cmd_cal_list[] = "load|open|short|thru|isoln|done|on|off|reset";
-  switch (get_str_index(argv[0], cmd_cal_list)) {
-    case 0:
-      cal_collect(CAL_LOAD);
-      return;
-    case 1:
-      cal_collect(CAL_OPEN);
-      return;
-    case 2:
-      cal_collect(CAL_SHORT);
-      return;
-    case 3:
-      cal_collect(CAL_THRU);
-      return;
-    case 4:
-      cal_collect(CAL_ISOLN);
+  int option = get_str_index(argv[0], cmd_cal_list);
+  switch (option) {
+    case CAL_LOAD:
+    case CAL_OPEN:
+    case CAL_SHORT:
+    case CAL_THRU:
+    case CAL_ISOLN:
+      if (!cal_collect(option))
+        shell_printf(ACQUISITION_UNAVAILABLE VNA_SHELL_NEWLINE_STR);
       return;
     case 5:
       cal_done();
@@ -2508,19 +2522,22 @@ VNA_SHELL_FUNCTION(cmd_transform)
   }
   //                                         0   1       2    3        4       5      6       7
   static const char cmd_transform_list[] = "on|off|impulse|step|bandpass|minimum|normal|maximum";
+  static const struct { uint8_t mask, val; } tr_modes[] = {
+    { TD_FUNC,   TD_FUNC_LOWPASS_IMPULSE },
+    { TD_FUNC,   TD_FUNC_LOWPASS_STEP },
+    { TD_FUNC,   TD_FUNC_BANDPASS },
+    { TD_WINDOW, TD_WINDOW_MINIMUM },
+    { TD_WINDOW, TD_WINDOW_NORMAL },
+    { TD_WINDOW, TD_WINDOW_MAXIMUM },
+  };
   for (i = 0; i < argc; i++) {
-    switch (get_str_index(argv[i], cmd_transform_list)) {
-      case 0: set_domain_mode(DOMAIN_TIME); break;
-      case 1: set_domain_mode(DOMAIN_FREQ); break;
-      case 2: set_timedomain_func(TD_FUNC_LOWPASS_IMPULSE); break;
-      case 3: set_timedomain_func(TD_FUNC_LOWPASS_STEP); break;
-      case 4: set_timedomain_func(TD_FUNC_BANDPASS); break;
-      case 5: set_timedomain_window(TD_WINDOW_MINIMUM); break;
-      case 6: set_timedomain_window(TD_WINDOW_NORMAL); break;
-      case 7: set_timedomain_window(TD_WINDOW_MAXIMUM); break;
-      default:
-        goto usage;
-    }
+    int idx = get_str_index(argv[i], cmd_transform_list);
+    if (idx < 0)
+      goto usage;
+    if (idx < 2)
+      set_domain_mode(idx == 0 ? DOMAIN_TIME : DOMAIN_FREQ);
+    else
+      props_mode = (props_mode & ~tr_modes[idx - 2].mask) | tr_modes[idx - 2].val;
   }
   return;
 usage:
@@ -2597,6 +2614,7 @@ VNA_SHELL_FUNCTION(cmd_port)
   }
   port = my_atoi(argv[0]);
   tlv320aic3204_select(port);
+  shell_i2c_error();
 }
 #endif
 
@@ -2625,6 +2643,7 @@ VNA_SHELL_FUNCTION(cmd_stat)
   (void)argv;
   for (int ch=0;ch<2;ch++){
     tlv320aic3204_select(ch);
+    if (shell_i2c_error()) return;
     DSP_START(4);
     DSP_WAIT;
 //    reset_dsp_accumerator();
@@ -2666,10 +2685,6 @@ VNA_SHELL_FUNCTION(cmd_stat)
 //  extern int awd_count;
 //  shell_printf("awd: %d" VNA_SHELL_NEWLINE_STR, awd_count);
 }
-#endif
-
-#ifndef VERSION
-#define VERSION "unknown"
 #endif
 
 const char NANOVNA_VERSION[] = VERSION;
@@ -2727,6 +2742,7 @@ VNA_SHELL_FUNCTION(cmd_si5351reg)
   uint8_t dat = my_atoui(argv[1]);
   uint8_t buf[] = { reg, dat };
   si5351_bulk_write(buf, 2);
+  shell_i2c_error();
 #endif
 }
 #endif
@@ -2787,6 +2803,7 @@ VNA_SHELL_FUNCTION(cmd_i2c){
   uint8_t reg  = my_atoui(argv[1]);
   uint8_t data = my_atoui(argv[2]);
   tlv320aic3204_write_reg(page, reg, data);
+  shell_i2c_error();
 }
 #endif
 
@@ -3033,9 +3050,9 @@ static const VNAShellCommand commands[] =
 #endif
     {"data"        , cmd_data        , 0},
     {"frequencies" , cmd_frequencies , 0},
-    {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
+    {"freq"        , cmd_freq        , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
     {"sweep"       , cmd_sweep       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
-    {"power"       , cmd_power       , CMD_RUN_IN_LOAD},
+    {"power"       , cmd_power       , CMD_WAIT_MUTEX|CMD_BREAK_SWEEP|CMD_RUN_IN_LOAD},
 #ifdef USE_VARIABLE_OFFSET
     {"offset"      , cmd_offset      , CMD_WAIT_MUTEX|CMD_RUN_IN_UI|CMD_RUN_IN_LOAD},
 #endif
@@ -3374,38 +3391,39 @@ bool sd_card_load_config(void){
   if (f_open(fs_file, "config.ini", FA_OPEN_EXISTING | FA_READ) != FR_OK)
     return FALSE;
 
-  // Disable shell output (not allow shell_printf write, but not block other output!!)
-  shell_stream = NULL;
-  char *buf = (char *)spi_buffer;
+  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
+                     sizeof(FATFS) + sizeof(FIL) + 512U + VNA_SHELL_MAX_LENGTH + 2048U,
+                 "spi_buffer too small to isolate sd_card_load_config from draw region");
+  char *buf  = ((char *)fs_file) - 512;
+  char *line = buf - VNA_SHELL_MAX_LENGTH;
   UINT size = 0;
+  FRESULT res;
 
   uint16_t j = 0, i;
-  while (f_read(fs_file, buf, 512, &size) == FR_OK && size > 0){
+  while ((res = f_read(fs_file, buf, 512, &size)) == FR_OK && size > 0) {
     i = 0;
     while (i < size) {
       uint8_t c = buf[i++];
-      // New line (Enter)
-      if (c == '\r') {
-//        shell_line[j  ] = '\r';
-//        shell_line[j+1] = '\n';
-//        shell_line[j+2] = 0;
-//        shell_printf(shell_line);
-        shell_line[j] = 0; j = 0;
-        const VNAShellCommand *scp = VNAShell_parceLine(shell_line);
-        if (scp && (scp->flags&CMD_RUN_IN_LOAD))
-          scp->sc_function(shell_nargs - 1, &shell_args[1]);
+      // New line (CR, LF, or CRLF)
+      if (c == '\r' || c == '\n') {
+        if (j == 0) continue;
+        line[j] = 0; j = 0;
+        VNAShell_executeCMDLine(line);
         continue;
       }
       // Others (skip)
       if (c < 0x20) continue;
       // Store
       if (j < VNA_SHELL_MAX_LENGTH - 1)
-        shell_line[j++] = (char)c;
+        line[j++] = (char)c;
     }
   }
-  f_close(fs_file);
-  PREPARE_STREAM;
-  return TRUE;
+  if (res == FR_OK && j > 0) {
+    line[j] = 0;
+    VNAShell_executeCMDLine(line);
+  }
+  FRESULT close_result = f_close(fs_file);
+  return res == FR_OK && close_result == FR_OK;
 }
 #endif
 

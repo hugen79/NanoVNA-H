@@ -524,7 +524,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     ui_draw_button((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2, LCD_HEIGHT/2-40, MESSAGE_BOX_WIDTH, 60, &b);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 10;
     y = LCD_HEIGHT/2-40 + 5;
-    lcd_drawstring(x, y, header);
+    lcd_drawstring(x, y, "%s", header);
     request_to_redraw(REDRAW_AREA);
   }
   if (text) {  // Draw window
@@ -532,7 +532,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     lcd_fill((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2+3, LCD_HEIGHT/2-40+FONT_STR_HEIGHT+8, MESSAGE_BOX_WIDTH-6, 60-FONT_STR_HEIGHT-8-3);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 20;
     y = LCD_HEIGHT/2-40 + FONT_STR_HEIGHT + 8 + 14;
-    lcd_drawstring(x, y, text);
+    lcd_drawstring(x, y, "%s", text);
     request_to_redraw(REDRAW_AREA);
   }
 
@@ -731,8 +731,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_calop_acb) {
   }
   // TODO: Hack! reset button state
   last_button = 0;
-  cal_collect(data);
-  selection = c_list[data].next;
+  if (cal_collect(data))
+    selection = c_list[data].next;
+  else
+    ui_message_box("Calibration", ACQUISITION_UNAVAILABLE, 1000);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_cal_enh_acb) {
@@ -1267,7 +1269,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_marker_tracking_acb) {
 }
 
 #ifdef __VNA_MEASURE_MODULE__
-extern const menuitem_t *menu_measure_list[];
+extern const menuitem_t *const menu_measure_list[];
 static UI_FUNCTION_ADV_CALLBACK(menu_measure_acb) {
   if (b){
     b->icon = current_props._measure == data ? BUTTON_ICON_GROUP_CHECKED : BUTTON_ICON_GROUP;
@@ -1605,7 +1607,7 @@ static FILE_LOAD_CALLBACK(load_bmp) {
     swap_bytes(buf_16, LCD_WIDTH);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 
@@ -1744,7 +1746,7 @@ static FILE_LOAD_CALLBACK(load_tiff) {
       buf_16[x] = RGB565(buf_8[3 * x + 0], buf_8[3 * x + 1], buf_8[3 * x + 2]);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT,  fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 #endif
@@ -1798,21 +1800,34 @@ static FILE_LOAD_CALLBACK(load_cmd) {
   (void)fno;
   (void)format;
   UINT size, i, j = 0;
+  FRESULT res;
   const int buffer_size = 256;
   const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
+  // Keep the script reader above the drawing region and below the FatFs objects.
+  _Static_assert(SPI_BUFFER_SIZE * sizeof(pixel_t) >=
+                     sizeof(FATFS) + sizeof(FIL) + 256U + 128U + 2048U,
+                 "spi_buffer too small to isolate load_cmd from draw region");
+  char *buf_8 = ((char *)fs_file) - buffer_size - line_size;
   char *line  = buf_8 + buffer_size;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
+  while ((res = f_read(f, buf_8, buffer_size, &size)) == FR_OK && size > 0) {
     for (i = 0; i < size; i++) {
       uint8_t c = buf_8[i];
-      if (c == '\r') {                             // New line (Enter)
+      if (c == '\r' || c == '\n') {                // CR, LF, or CRLF
+        if (j == 0) continue;
         line[j] = 0; j = 0;
         VNAShell_executeCMDLine(line);
       }
       else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
+      else if (j < line_size - 1) line[j++] = (char)c; // Store
     }
-  }return NULL;
+  }
+  if (res != FR_OK)
+    return "Read err";
+  if (j > 0) {
+    line[j] = 0;
+    VNAShell_executeCMDLine(line);
+  }
+  return NULL;
 }
 #endif
 
@@ -2394,7 +2409,7 @@ const menuitem_t menu_measure[] = {
 };
 
 // Dynamic menu selector depend from measure mode
-const menuitem_t *menu_measure_list[] = {
+const menuitem_t *const menu_measure_list[] = {
   [MEASURE_NONE] = menu_measure,
 #ifdef __USE_LC_MATCHING__
   [MEASURE_LC_MATH] = menu_measure_lc,
@@ -2712,14 +2727,14 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
 #if _USE_FONT_ != _USE_SMALL_FONT_
     if (menu_button_height < lines * FONT_GET_HEIGHT + 2) {
       lcd_set_font(FONT_SMALL);
-      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, text);
+      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, "%s", text);
   }
     else {
       lcd_set_font(FONT_NORMAL);
-      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
   }
 #else
-    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
 #endif
   }
   // Erase empty buttons
@@ -3321,7 +3336,7 @@ static void draw_text_input(const char *buf) {
   uint16_t x = 14 + FONT_STR_WIDTH(5);
   uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT + NUM_INPUT_HEIGHT)/2;
   lcd_fill(x, y, FONT_STR_WIDTH(20), FONT_GET_HEIGHT);
-  lcd_printf(x, y, buf);
+  lcd_printf(x, y, "%s", buf);
 #else
   int n = 2;
   uint16_t x = 14 + FONT_STR_WIDTH(5);
