@@ -280,6 +280,10 @@ ULIBS = -lm
 RULESPATH = $(CHIBIOS)/os/common/startup/ARMCMx/compilers/GCC
 include $(RULESPATH)/rules.mk
 
+# Keep the hot RF/DSP/sweep/plot paths at -O2 while storing and UI code use -Os.
+COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o)
+$(COLD_OBJS): COPT += -Os
+
 flash: build/$(PROJECT).bin
 	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/$(PROJECT).bin
 
@@ -293,4 +297,3 @@ else
 	@etags *.[ch] NANOVNA_STM32_F072/*.[ch] $(shell find ChibiOS/os/hal/ports/STM32/STM32F0xx ChibiOS/os -name \*.\[ch\] -print) 
 endif
 	@ls -l TAGS
-
