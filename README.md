@@ -17,12 +17,40 @@ NanoVNA-H4 `TARGET = F303`
 
 
 
-It is recommended to compile with gcc-arm-none-eabi 8, and exceptions may occur with other versions of the compiler.
-Please sync the CibiOS submodule before compiling.
+Both targets were built with Arm GNU Toolchain 15.2.Rel1 (GCC 15.2.1). The bilingual F072 build uses `-Os` with `-O2` for DSP, synthesizer and math. H4 keeps its original mixed optimization settings.
+
+1.2.52 includes English and Simplified Chinese menus. Select **CONFIG → 中文 / EN** to switch immediately, then **保存设置** to persist the current configuration. Select **设置 → English** to switch back. Expert Settings and Measure submenus, technical readouts and the shell stay in English. Use `BILINGUAL=no` in a separate `BUILDDIR` for an English-only build.
+
+### Clock generator variants
+
+Each board can be built for its clock generator chip with `CLOCK=SI`, `CLOCK=MS`, or `CLOCK=ZK`:
+
+- `SI` selects Si5351, the H4_SI5351 band table, and the 290.00011 MHz harmonic threshold.
+- `MS` selects MS5351, the 36H_MS5351 band table, and the 290.00011 MHz harmonic threshold.
+- `ZK` selects ZeeTK/SJWCH5351, the 37H_SJWCH5351 band table, and the 300.00011 MHz harmonic threshold.
+
+`ZK` remains the default when `CLOCK` is not specified. Build each variant in its own `BUILDDIR`, for example:
 
 ```
-$ git submodule update --init --recursive
+$ make TARGET=F072 CLOCK=SI BUILDDIR=build-h-si
+$ make TARGET=F303 CLOCK=MS BUILDDIR=build-h4-ms
 ```
+
+### SD card notes
+
+NanoVNA-H supports FAT12/FAT16/FAT32 with 8.3 names only. NanoVNA-H4 also supports exFAT and long names up to 64 characters (CP866-compatible names; the browser truncates long names on screen). The H4 default SD SPI clock is 36 MHz; use `SD_SLOW=yes` in a separate `BUILDDIR` to build an 18 MHz compatibility variant.
+
+`sd_read FILE` returns a four-byte little-endian file size followed by the data; a read error pads the advertised length with zeros and prints `err: read`. On H4, legacy `sd_read` rejects exFAT files larger than 4,294,967,295 bytes with `err: size`; use checked mode for those files. `sd_read FILE checked` instead returns a sequence of two-byte little-endian block lengths (1 to 512) followed by the block data. A zero length terminates success; `0xffff` terminates failure and all earlier blocks must be discarded.
+
+The checked-in menu glyphs are a WenQuanYi bitmap subset. With Debian `xfonts-wqy` and Python `freetype-py`, run `python3 tools/menu_font.py` to regenerate them. See `fonts/WQY-COPYRIGHT` and `fonts/WQY-GPL-2` for licensing.
+
+This repository bundles the required ChibiOS tree in `ChibiOS.7z`. The pinned `ChibiOS` git submodule is incompatible with `NANOVNA_STM32_F072/mcuconf.h` and fails to compile; it is not used by default—extract `ChibiOS.7z` instead of initializing the submodule:
+
+```
+$ 7z x ChibiOS.7z
+```
+
+If `7z` is unavailable, `python3 -m py7zr x ChibiOS.7z` works as a fallback. If you keep the extracted `ChibiOS` directory elsewhere (or want out-of-tree build artifacts), pass `CHIBIOS=/path/to/ChibiOS` and `BUILDDIR=/path/to/build` to `make`.
 
 
 
@@ -40,17 +68,28 @@ $ brew install dfu-util
 ### Linux
 
 Download arm cross tools from [here](https://developer.arm.com/tools-and-software/open-source-software/developer-tools/gnu-toolchain/gnu-rm/downloads).
+Use `arm-none-eabi-gcc` from your PATH. The commands below show an older GCC 8 installation for reference.
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 ```
 
 ```
-$ make
+$ 7z x ChibiOS.7z
+$ make TARGET=F072                    # NanoVNA-H  -> build/H.bin
+$ make clean && make TARGET=F303      # NanoVNA-H4 -> build/H4.bin (or pass BUILDDIR=build-f303 to keep both)
 ```
+
+To run the host regression test suite:
+
+```
+$ ./tests/host/run.sh
+```
+
+SD scripts accept CR, LF or CRLF. The loader stops before executing an overlong line (maximum 63 characters in `config.ini`, 127 in browser scripts). Earlier commands remain in effect.
 
 
 
@@ -129,29 +168,29 @@ Download arm cross tools from [here](https://developer.arm.com/tools-and-softwar
 
 ```
 $ wget https://developer.arm.com/-/media/Files/downloads/gnu-rm/8-2018q4/gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ sudo tar xfj -C /usr/local gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
-$ PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
-$ sudo apt install -y dfu-util
+$ sudo tar -C /usr/local -xf gcc-arm-none-eabi-8-2018-q4-major-linux.tar.bz2
+$ export PATH=/usr/local/gcc-arm-none-eabi-8-2018-q4-major/bin:$PATH
+$ sudo apt install -y dfu-util 7zip   # use p7zip-full on older Debian/Ubuntu releases
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#fetch-source-code)Fetch source code
 
-Fetch source and submodule.
+Extract the bundled ChibiOS archive after cloning (do not use `git submodule update`):
 
 ```
-$ git clone https://github.com/ttrftech/NanoVNA.git
-$ cd NanoVNA
-$ git submodule update --init --recursive
+$ 7z x ChibiOS.7z
 
 ```
 
 ## [](https://github.com/ttrftech/NanoVNA#build)Build
 
-Just make in the directory.
+Run `make` in the repository root (`TARGET=F072` for NanoVNA-H -> `build/H.bin`, `TARGET=F303` for NanoVNA-H4 -> `build/H4.bin`). Run `make clean` before switching `TARGET` (or pass a separate `BUILDDIR=...`):
 
 ```
-$ make
+$ make TARGET=F072
+# Clean before building a different target into the default build/ directory:
+$ make clean && make TARGET=F303
 
 ```
 
@@ -175,7 +214,7 @@ First, make device enter DFU mode by one of following methods.
 Then, flash firmware using dfu-util via USB.
 
 ```
-$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/ch.bin
+$ dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/H.bin   # or build/H4.bin for NanoVNA-H4
 
 ```
 

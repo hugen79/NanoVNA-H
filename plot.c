@@ -442,10 +442,22 @@ static void invalidate_rect_func(int x0, int y0, int x1, int y1) {
 // Help functions
 static float get_l(float re, float im) {return (re*re + im*im);}
 static float get_w(int i) {return 2.0f * VNA_PI * getFrequency(i);}
-static float get_s11_r(float re, float im, float z) {return vna_fabsf(2.0f * z * re / get_l(re, im) - z);}
-static float get_s21_r(float re, float im, float z) {return  1.0f * z * re / get_l(re, im) - z;}
-static float get_s11_x(float re, float im, float z) {return -2.0f * z * im / get_l(re, im);}
-static float get_s21_x(float re, float im, float z) {return -1.0f * z * im / get_l(re, im);}
+static float get_s11_r(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? INFINITY : vna_fabsf(2.0f * z * re / l - z);
+}
+static float get_s21_r(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? INFINITY : (1.0f * z * re / l - z);
+}
+static float get_s11_x(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? 0.0f : (-2.0f * z * im / l);
+}
+static float get_s21_x(float re, float im, float z) {
+  float l = get_l(re, im);
+  return (l == 0.0f) ? 0.0f : (-1.0f * z * im / l);
+}
 
 //**************************************************************************************
 // LINEAR = |S|
@@ -476,7 +488,8 @@ static float phase(int i, const float *v) {
 //**************************************************************************************
 // Group delay
 //**************************************************************************************
-static float groupdelay(const float *v, const float *w, uint32_t deltaf) {
+static float groupdelay(const float *v, const float *w, float deltaf) {
+  if (deltaf == 0.0f) return 0.0f;
 #if 1
   // atan(w)-atan(v) = atan((w-v)/(1+wv)), for complex v and w result q = v / w
   float r = w[0]*v[0] + w[1]*v[1];
@@ -540,7 +553,10 @@ static float reactance(int i, const float *v) {
 static float mod_z(int i, const float *v) {
   (void) i;
   const float z0 = PORT_Z;
-  return z0 * vna_sqrtf(get_l(1.0f + v[0], v[1]) / get_l(1.0f - v[0], v[1])); // always >= 0
+  float l = get_l(1.0f - v[0], v[1]);
+  if (l == 0.0f)
+    return INFINITY;
+  return z0 * vna_sqrtf(get_l(1.0f + v[0], v[1]) / l); // always >= 0
 }
 
 static float phase_z(int i, const float *v) {
@@ -559,12 +575,16 @@ static float phase_z(int i, const float *v) {
 static float series_c(int i, const float *v) {
   const float zi = reactance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f || zi == 0.0f)
+    return INFINITY;
   return -1.0f / (w * zi);
 }
 
 static float series_l(int i, const float *v) {
   const float zi = reactance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return zi / w;
 }
 
@@ -576,6 +596,8 @@ static float qualityfactor(int i, const float *v) {
   (void) i;
   const float r = 1.0f - get_l(v[0], v[1]);
   const float x = 2.0f * v[1];
+  if (r == 0.0f)
+    return (x == 0.0f) ? 0.0f : INFINITY;
   return vna_fabsf(x / r);
 }
 
@@ -608,7 +630,12 @@ static float susceptance(int i, const float *v) {
 //**************************************************************************************
 static float parallel_r(int i, const float *v) {
 #if 1
-  return 1.0f / conductance(i, v);
+  float g = conductance(i, v);
+  if (g == 0.0f)
+    return INFINITY;
+  if (vna_isinff(g))
+    return 0.0f;
+  return 1.0f / g;
 #else
   (void) i;
   const float re = 1.0f + v[0], im = v[1];
@@ -620,7 +647,10 @@ static float parallel_r(int i, const float *v) {
 
 static float parallel_x(int i, const float *v) {
 #if 1
-  return -1.0f / susceptance(i, v);
+  float b = susceptance(i, v);
+  if (b == 0.0f)
+    return INFINITY;
+  return -1.0f / b;
 #else
   (void) i;
   const float z0 = PORT_Z;
@@ -637,17 +667,26 @@ static float parallel_x(int i, const float *v) {
 static float parallel_c(int i, const float *v) {
   const float yi = susceptance(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return yi / w;
 }
 
 static float parallel_l(int i, const float *v) {
   const float xp = parallel_x(i, v);
   const float w = get_w(i);
+  if (w == 0.0f)
+    return 0.0f;
   return xp / w;
 }
 
 static float mod_y(int i, const float *v) {
-  return 1.0f / mod_z(i, v); // always >= 0
+  float z = mod_z(i, v);
+  if (z == 0.0f)
+    return INFINITY;
+  if (vna_isinff(z))
+    return 0.0f;
+  return 1.0f / z; // always >= 0
 }
 
 //**************************************************************************************
@@ -672,6 +711,8 @@ static float s21shunt_z(int i, const float *v) {
   (void) i;
   float l1 = get_l(v[0], v[1]);
   float l2 = get_l(1.0f - v[0], v[1]);
+  if (l2 == 0.0f)
+    return INFINITY;
   return 0.5f * PORT_Z * vna_sqrtf(l1 / l2);
 }
 
@@ -689,21 +730,27 @@ static float s21series_z(int i, const float *v) {
   (void) i;
   float l1 = get_l(v[0], v[1]);
   float l2 = get_l(1.0f - v[0], v[1]);
+  if (l1 == 0.0f)
+    return INFINITY;
   return 2.0f * PORT_Z * vna_sqrtf(l2 / l1);
 }
 
 static float s21_qualityfactor(int i, const float *v) {
   (void) i;
-  return vna_fabsf(v[1] / (v[0] - get_l(v[0], v[1])));
+  float d = v[0] - get_l(v[0], v[1]);
+  if (d == 0.0f)
+    return (v[1] == 0.0f) ? 0.0f : INFINITY;
+  return vna_fabsf(v[1] / d);
 }
 
 //**************************************************************************************
 // Group delay
 //**************************************************************************************
 float groupdelay_from_array(int i, const float *v) {
+  if (sweep_points <= 1) return 0.0f;
   int bottom = (i ==              0) ? 0 : -1; // get prev point
   int top    = (i == sweep_points-1) ? 0 :  1; // get next point
-  freq_t deltaf = get_sweep_frequency(ST_SPAN) / ((sweep_points - 1) / (top - bottom));
+  float deltaf = (float)get_sweep_frequency(ST_SPAN) * (top - bottom) / (sweep_points - 1);
   return groupdelay(&v[2*bottom], &v[2*top], deltaf);
 }
 
@@ -807,7 +854,7 @@ static void trace_print_value_string(int xpos, int ypos, int t, int index, int i
   get_value_cb_t c = trace_info_list[type].get_value_cb;
   if (c){                                                               // Run standard get value function from table
     float v = c(index, coeff);                                          // Get value
-    if (index_ref >= 0 && !vna_isinff(v)) v-=c(index, array[index_ref]);// Calculate delta value
+    if (index_ref >= 0 && !vna_isinff(v)) v-=c(index_ref, array[index_ref]);// Calculate delta value
     cell_printf(xpos, ypos, format, v, trace_info_list[type].symbol);
   }
   else { // Need custom marker format for SMITH / POLAR
@@ -870,7 +917,7 @@ static int getTracesPoints(int t) {
 }
 
 void plot_debug_data(int t, int point, int y) {
-  trace_index[TRACES_MAX + t][point].x = CELLOFFSETX + (point-1) * WIDTH / (sweep_points-1);
+  trace_index[TRACES_MAX + t][point].x = CELLOFFSETX + (sweep_points > 1 ? (point-1) * WIDTH / (sweep_points-1) : 0);
   trace_index[TRACES_MAX + t][point].y = y;
   redraw_request|= REDRAW_AREA;
 }
@@ -1142,6 +1189,8 @@ static void cell_draw_measure(int x0, int y0){
 //           Calculate and cache point coordinates for trace
 //**************************************************************************************
 static void trace_into_index(int t) {
+  if (sweep_points == 0)
+    return;
   uint16_t start = 0, stop = sweep_points - 1, i;
   float (*array)[2] = measured[trace[t].channel];
     index_t *index = trace_index[t];
@@ -1152,7 +1201,7 @@ static void trace_into_index(int t) {
   if (type & RECTANGULAR_GRID_MASK) {                             // Run build for rect grid
     const float dscale = GRIDY / scale;
     if (type & (1<<TRC_SWR)) refpos+= dscale;                     // For SWR need shift value by 1.0 down
-    uint32_t dx = ((WIDTH)<<16) / (sweep_points-1), x = (CELLOFFSETX<<16) + dx * start + 0x8000;
+    uint32_t dx = (sweep_points > 1) ? (((WIDTH)<<16) / (sweep_points-1)) : 0, x = (CELLOFFSETX<<16) + dx * start + 0x8000;
     int32_t y;
     for (i = start; i <= stop; i++, x+= dx) {
       float v = c ? c(i, array[i]) : 0.0f;       // Get value
@@ -1382,6 +1431,7 @@ static void draw_cell(int x0, int y0) {
   cell_buffer = lcd_get_cell_buffer();
 
   // Clear buffer ("0 : height" lines)
+  _Static_assert(__alignof__(spi_buffer) >= 4, "spi_buffer must be 4-byte aligned for uint32_t cell clear");
 #if CELLWIDTH%8 != 0
 #error "CELLWIDTH % 8 should be == 0 for speed, or need rewrite cell cleanup"
 #endif
@@ -1421,7 +1471,7 @@ static void draw_cell(int x0, int y0) {
   for (t = 0; t < TRACES_MAX; t++) {
     if (trace[t].enabled) {
       trace_type |= (1 << trace[t].type);
-      if (trace[t].type == TRC_SMITH && !ADMIT_MARKER_VALUE(trace[t].smith_format)) trace_type|= (1<<31);
+      if (trace[t].type == TRC_SMITH && !ADMIT_MARKER_VALUE(trace[t].smith_format)) trace_type|= (1U << 31);
     }
   }
   c = GET_PALTETTE_COLOR(LCD_GRID_COLOR);
@@ -1443,7 +1493,7 @@ static void draw_cell(int x0, int y0) {
   }
   // Smith greed
   if (trace_type & (1 << TRC_SMITH)) {
-    if (trace_type & (1<<31))
+    if (trace_type & (1U << 31))
       cell_smith_grid(x0, y0, w, h, c);
     else
       cell_admit_grid(x0, y0, w, h, c);
@@ -1688,10 +1738,15 @@ static void draw_cal_status(void) {
 #define BATTERY_TOP_LEVEL       4100
 #define BATTERY_BOTTOM_LEVEL    3300
 #define BATTERY_WARNING_LEVEL   3400
+static int16_t last_vbat = 0;
+
 static void draw_battery_status(void) {
   int16_t vbat = adc_vbat_read();
-  if (vbat <= 0)
+  if (vbat <= 0) {
+    last_vbat = 0;
     return;
+  }
+  last_vbat = vbat;
   uint8_t string_buf[24];
   // Set battery color
   lcd_set_colors(vbat < BATTERY_WARNING_LEVEL ? LCD_LOW_BAT_COLOR : LCD_NORMAL_BAT_COLOR, LCD_BG_COLOR);
@@ -1747,9 +1802,17 @@ void draw_all(void) {
     draw_frequencies();
   if (redraw_request & REDRAW_CAL_STATUS)
     draw_cal_status();
-  if (redraw_request & REDRAW_BATTERY)
+  if (redraw_request & (REDRAW_BATTERY | REDRAW_CLRSCR))
     draw_battery_status();
   redraw_request = 0;
+}
+
+void request_battery_redraw(void) {
+  int16_t vbat = adc_vbat_read();
+  if (vbat <= 0)
+    last_vbat = 0;
+  else if (vbat != last_vbat)
+    request_to_redraw(REDRAW_BATTERY);
 }
 
 //**************************************************************************************

@@ -63,8 +63,8 @@
  #undef __USE_DISPLAY_DMA_RX__
 #endif
 
-// LCD display buffer
-pixel_t spi_buffer[SPI_BUFFER_SIZE];
+// LCD display buffer (must stay 4-byte aligned for uint32_t/float casts in plot.c and main.c even under -Os)
+pixel_t spi_buffer[SPI_BUFFER_SIZE] __attribute__((aligned(4)));
 // Default foreground & background colors
 pixel_t foreground_color = 0;
 pixel_t background_color = 0;
@@ -1168,12 +1168,21 @@ void ili9341_test(int mode) {
 #define SD_DMA_RX           DMA1_Channel2    // DMA1 channel 2 use for SPI1 rx
 #define SD_DMA_TX           DMA1_Channel3    // DMA1 channel 3 use for SPI1 tx
 // Define SD SPI speed on work
+#ifdef SD_SPI_SLOW
+// Compatibility option: H4 is 18MHz instead of the default 36MHz.
+#define SD_SPI_SPEED        SPI_BR_DIV4
+#define SD_SPI_RX_SPEED     SPI_BR_DIV4
+#else
 #define SD_SPI_SPEED        SPI_BR_DIV2
-// div4 give less error and high speed for Rx
 #define SD_SPI_RX_SPEED     SPI_BR_DIV2
+#endif
 
 // Define SD SPI speed on initialization (100-400kHz need)
 #define SD_INIT_SPI_SPEED   SPI_BR_DIV256
+
+// Allow slow cards to complete data responses and internal write busy time.
+#define SD_READ_TOKEN_TIMEOUT  MS2ST(250)
+#define SD_BUSY_TIMEOUT        MS2ST(500)
 
 // Local values for SD card state
 static uint8_t CardStatus  = 0;      // Status: power on, write protect and Type 0:MMC, 1:SDC, 2:Block addressing
@@ -1321,7 +1330,7 @@ static uint8_t SD_WaitNotBusy(uint32_t wait_time) {
 // Receive data block from SD
 static bool SD_RxDataBlock(uint8_t *buff, uint16_t len, uint8_t token) {
   // loop until receive read response token or timeout ~100ms
-  if (!SD_WaitDataToken(token, MS2ST(100))) {
+  if (!SD_WaitDataToken(token, SD_READ_TOKEN_TIMEOUT)) {
     DEBUG_PRINT(" rx SD_WaitDataToken err\r\n");
     return FALSE;
   }
@@ -1370,7 +1379,7 @@ static bool SD_TxDataBlock(const uint8_t *buff, uint16_t len, uint8_t token) {
     return FALSE;
   }
 #if 0  // Wait busy in block transfer (recommended timeout is 250ms (500ms for SDXC) set 250ms
-  if (token == SD_TOKEN_START_M_BLOCK && (r1 = SD_WaitNotBusy(MS2ST(250))) != 0xFF) {
+  if (token == SD_TOKEN_START_M_BLOCK && (r1 = SD_WaitNotBusy(SD_BUSY_TIMEOUT)) != 0xFF) {
     DEBUG_PRINT(" Tx busy error = %04\n", (uint32_t)r1);
     return FALSE;
   }
@@ -1386,7 +1395,7 @@ static uint8_t SD_SendCmd(uint8_t cmd, uint32_t arg) {
   // Advanced command (ACMD__), need send CMD55 before
   if ((cmd & 0x80) && (r1 = SD_SendCmd(CMD55, 0)) > 1) return r1;
   // wait SD ready after last Tx (recommended timeout is 250ms (500ms for SDXC) set 250ms
-  if ((r1 = SD_WaitNotBusy(MS2ST(500))) != 0xFF) {
+  if ((r1 = SD_WaitNotBusy(SD_BUSY_TIMEOUT)) != 0xFF) {
     DEBUG_PRINT(" SD_WaitNotBusy CMD%d err, %02x\r\n", cmd-0x40, (uint32_t)r1);
     return 0xFF;
   }
@@ -1605,7 +1614,7 @@ DRESULT disk_write(BYTE pdrv, const BYTE* buff, DWORD sector, UINT count) {
     if (SD_SendCmd(CMD24, sector) == 0 && SD_TxDataBlock(buff, SD_SECTOR_SIZE, SD_TOKEN_START_BLOCK))
       count--;
   } else if (SD_SendCmd(CMD25, sector) == 0) {        // Write multiple blocks, wait busy
-    while (SD_TxDataBlock(buff, SD_SECTOR_SIZE, SD_TOKEN_START_M_BLOCK) && SD_WaitNotBusy(MS2ST(250)) == 0xFF && --count)
+    while (SD_TxDataBlock(buff, SD_SECTOR_SIZE, SD_TOKEN_START_M_BLOCK) && SD_WaitNotBusy(SD_BUSY_TIMEOUT) == 0xFF && --count)
       buff+= SD_SECTOR_SIZE;
     spi_TxByte(SD_TOKEN_STOP_M_BLOCK);                // Finish multiple block write
   }
@@ -1641,7 +1650,7 @@ DRESULT disk_ioctl(BYTE pdrv, BYTE cmd, void* buff) {
     // Nothing to do for this command if each write operation to the media is completed
     // within the disk_write function.
     case CTRL_SYNC:
-      if (SD_WaitNotBusy(MS2ST(200)) == 0xFF) res = RES_OK;
+      if (SD_WaitNotBusy(SD_BUSY_TIMEOUT) == 0xFF) res = RES_OK;
     break;
 #if FF_USE_TRIM == 1
     // Informs the device the data on the block of sectors is no longer needed and it can be erased.

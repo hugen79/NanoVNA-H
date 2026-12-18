@@ -409,6 +409,11 @@ int chvprintf(BaseSequentialStream *chp, const char *fmt, va_list ap) {
         value.u = va_arg(ap, uint32_t);
       else
         value.f = va_arg(ap, double);
+      if (vna_isnanf(value.f)) {
+        *p++ = 'N'; *p++ = 'a'; *p++ = 'N';
+        state &= ~PAD_ZERO;
+        break;
+      }
       if (value.f < 0) {
         state|=NEGATIVE;
         *p++ = '-';

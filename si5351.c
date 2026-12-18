@@ -34,12 +34,16 @@
 static uint8_t  current_band   = 0;
 static uint8_t  current_power  = 0;
 static uint32_t current_freq   = 0;
+// Initialization temporarily programs the codec reference clock. Remember
+// the requested generator frequency independently of the applied register cache.
+static uint32_t requested_freq = XTALFREQ;
 // Use cache for this reg, not update if not change
 static uint8_t  clk_cache[3] = {0, 0, 0};
 
 static void si5351_reset_cache(void){
   current_band = 0;
   current_freq = 0;
+  clk_cache[0] = clk_cache[1] = clk_cache[2] = 0;
 }
 
 #ifdef ENABLE_SI5351_TIMINGS
@@ -53,7 +57,7 @@ uint16_t timings[8]={
   DELAY_RESET_PLL_BEFORE,  // 5
   DELAY_RESET_PLL_AFTER,   // 6
 };
-inline void si5351_set_timing(int i, int v) {timings[i]=US2ST(v);}
+void si5351_set_timing(int i, int v) {timings[i]=US2ST(v);}
 #undef DELAY_BAND_1_2
 #undef DELAY_BAND_3_4
 #undef DELAY_BANDCHANGE
@@ -73,7 +77,7 @@ inline void si5351_set_timing(int i, int v) {timings[i]=US2ST(v);}
 
 uint32_t si5351_get_frequency(void)
 {
-  return current_freq;
+  return rf_i2c_failed ? 0 : current_freq;
 }
 
 #ifdef USE_VARIABLE_OFFSET
@@ -86,13 +90,12 @@ void si5351_set_frequency_offset(int32_t offset)
 #endif
 
 void si5351_set_power(uint8_t drive_strength){
-  if (drive_strength == current_power) return;
-  si5351_set_frequency(current_freq, drive_strength);
+  si5351_set_frequency(requested_freq, drive_strength);
 }
 
 void si5351_bulk_write(const uint8_t *buf, int len)
 {
-  i2c_transfer(SI5351_I2C_ADDR, buf, len);
+  rf_i2c_write(SI5351_I2C_ADDR, buf, len);
 }
 
 #if 0
@@ -142,6 +145,8 @@ const uint8_t si5351_configs[] = {
   0 // sentinel
 };
 
+static int program_frequency(uint32_t freq, uint8_t drive_strength, bool set_gain);
+
 void
 si5351_init(void)
 {
@@ -153,7 +158,10 @@ si5351_init(void)
   }
   si5351_set_band_mode(config._band_mode);
   // Set any (let it be XTALFREQ) frequency for AIC can run
-  si5351_set_frequency(XTALFREQ, 0);
+  // The codec may still need this clock for initialization. Do not access
+  // its gain registers before it is configured and on the correct page.
+  program_frequency(XTALFREQ, 0, false);
+  current_band = 0; // Apply the codec gain on the next measurement.
 }
 
 static const uint8_t disable_output[] = {
@@ -271,7 +279,8 @@ si5351_setupMultisynth(uint32_t  channel,
 
   /* Configure the clk control and enable the output */
   chctrl|= SI5351_CLK_INPUT_MULTISYNTH_N;
-  if (num == 0)
+  // div is in units of 1/128. Integer mode requires an even divider.
+  if (num == 0 && (div & 0xffU) == 0)
     chctrl|= SI5351_CLK_INTEGER_MODE;
   if (clk_cache[channel] != chctrl) {
     si5351_write(SI5351_REG_16_CLK0_CONTROL + channel, chctrl);
@@ -279,35 +288,40 @@ si5351_setupMultisynth(uint32_t  channel,
   }
 }
 
-// Find better approximate values for n/d
-#define MAX_DENOMINATOR ((1 << 20) - 1)
-static void approximate_fraction(uint32_t *n, uint32_t *d)
+// Fit a proper remainder n/d to P2/P3. Return the carry into P1.
+#define MAX_DENOMINATOR ((1U << 20) - 1)
+static uint32_t approximate_fraction(uint32_t *n, uint32_t *d)
 {
-#if 1
-  // cf. https://github.com/python/cpython/blob/master/Lib/fractions.py#L227
-  uint32_t denom = *d;
-  if (denom > MAX_DENOMINATOR) {
-    uint32_t num = *n;
-    uint32_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
-    while (denom != 0) {
-      uint32_t a = num / denom;
-      uint32_t b = num % denom;
-      uint32_t q2 = q0 + a*q1;
-      if (q2 > MAX_DENOMINATOR)
-        break;
-      uint32_t p2 = p0 + a*p1;
-      p0 = p1; q0 = q1; p1 = p2; q1 = q2;
-      num = denom; denom = b;
+  uint32_t num = *n, denom = *d;
+  if (denom <= MAX_DENOMINATOR) return 0;
+
+  // Skip the initial zero quotient and alternate convergents in place.
+  // Each denominator is bounded by the input denominator (uint32_t).
+  uint32_t p0 = 0, q0 = 1, p1 = 1, q1 = 0;
+  while (num) {
+    uint32_t a = denom / num;
+    q1 += a * q0;
+    if (q1 > MAX_DENOMINATOR) break;
+    p1 += a * p0;
+    denom -= a * num;
+    if (!denom) {
+      p0 = p1;
+      q0 = q1;
+      break;
     }
-    *n = p1;
-    *d = q1;
+    a = num / denom;
+    q0 += a * q1;
+    if (q0 > MAX_DENOMINATOR) {
+      p0 = p1;
+      q0 = q1;
+      break;
+    }
+    p0 += a * p1;
+    num -= a * denom;
   }
-#else
-  while (*d >= MAX_DENOMINATOR) {
-    *n >>= 1;
-    *d >>= 1;
-  }
-#endif
+  *d = q0;
+  *n = p0 == q0 ? 0 : p0;
+  return p0 == q0;
 }
 
 // Setup Multisynth divider for get correct output freq if fixed PLL = pllfreq
@@ -317,7 +331,7 @@ si5351_set_frequency_fixedpll(uint32_t channel, uint64_t pllfreq, uint32_t freq,
   uint32_t div = pllfreq / freq; // range: 8 ~ 1800 * 128
   uint32_t num = pllfreq % freq;
   uint32_t denom = freq;
-  approximate_fraction(&num, &denom);
+  div += approximate_fraction(&num, &denom);
   si5351_setupMultisynth(channel, div, num, denom, rdiv, chctrl);
 }
 
@@ -328,7 +342,7 @@ static void si5351_setupPLL_freq(uint32_t pllSource, uint64_t pllfreq, uint32_t 
   uint32_t multi = pllfreq / xtal;
   uint32_t num   = pllfreq % xtal;
   uint32_t denom = xtal;
-  approximate_fraction(&num, &denom);
+  multi += approximate_fraction(&num, &denom);
   si5351_setupPLL(pllSource, multi, num, denom);
 }
 
@@ -396,7 +410,11 @@ void si5351_update_band_config(int idx, uint32_t pidx, uint32_t v){
   }
 }
 #else
-static const band_strategy_t *band_s;
+static const struct band_mode_entry {
+  const band_strategy_t *table;
+  uint8_t count;
+} *active_band;
+#define band_s (active_band->table)
 #endif
 
 /*
@@ -483,30 +501,43 @@ CONST_BAND band_strategy_t band_strategy_37H_SJWCH5351[] = {
 		  {           11, SI5351_FIXED_MULT,{ 4},11,13, SI5351_CLK_DRIVE_STRENGTH_8MA, SI5351_CLK_DRIVE_STRENGTH_8MA, 55, 55, 11*12*4}  // 9
 		};
 
-void si5351_set_band_mode(uint16_t t) {
-  static const band_strategy_t *bs[] = {
+static const struct band_mode_entry band_modes[] = {
 /*
 #if defined(NANOVNA_F303)
 */
-    band_strategy_H4_SI5351,  band_strategy_36H_MS5351, band_strategy_37H_SJWCH5351
-	/*
+  { band_strategy_H4_SI5351,     ARRAY_COUNT(band_strategy_H4_SI5351) },
+  { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+  { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
+/*
 #else
-    band_strategy_33H_SI5351, band_strategy_36H_MS5351, band_strategy_37H_SJWCH5351
+  { band_strategy_33H_SI5351,    ARRAY_COUNT(band_strategy_33H_SI5351) },
+  { band_strategy_36H_MS5351,    ARRAY_COUNT(band_strategy_36H_MS5351) },
+  { band_strategy_37H_SJWCH5351, ARRAY_COUNT(band_strategy_37H_SJWCH5351) },
 #endif
 */
-  };
-  band_s = bs[t];
+};
+
+void si5351_set_band_mode(uint16_t t) {
+  if (t >= ARRAY_COUNT(band_modes))
+    t = 0;
+  active_band = &band_modes[t];
+  si5351_reset_cache();
 }
 
 uint32_t
 si5351_get_harmonic_lvl(uint32_t freq){
   uint16_t i;
-  for (i = 0; ; i++){
-    uint32_t f = band_s[i].freq; if (f < 20) f*=config._harmonic_freq_threshold;
+  if (!active_band || active_band->count <= 1)
+    return 0;
+  uint16_t last = active_band->count - 1;
+  for (i = 0; i < last; i++){
+    uint64_t f = band_s[i].freq;
+    if (f < 20)
+      f *= config._harmonic_freq_threshold;
     if (freq <= f)
       return i;
   }
-  return i;
+  return last;
 }
 
 /*
@@ -520,11 +551,12 @@ si5351_get_harmonic_lvl(uint32_t freq){
 #define FREQ_CHANNEL         1
 #define AUDIO_CODEC_CHANNEL  2
 
-int
-si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
+static int
+program_frequency(uint32_t freq, uint8_t drive_strength, bool set_gain)
 {
   uint8_t band;
   int delay = 0;
+  if (rf_i2c_failed) return -1;
   if (freq == 0) return 0;
   uint32_t rdiv = 0;
   uint32_t fdiv, pll_n;
@@ -556,7 +588,7 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     current_power = drive_strength;
   }
 
-  if (freq == current_freq)
+  if (freq == current_freq && current_band)
     return DELAY_CHANNEL_CHANGE;
 
   if (current_band != band) {
@@ -564,7 +596,7 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     if (DELAY_RESET_PLL_BEFORE)
       si5351_reset_pll(SI5351_PLL_RESET_A | SI5351_PLL_RESET_B);
     // Set new gain values
-    if (band_s[current_band].l_gain != band_s[band].l_gain || band_s[current_band].r_gain != band_s[band].r_gain)
+    if (set_gain && (band_s[current_band].l_gain != band_s[band].l_gain || band_s[current_band].r_gain != band_s[band].r_gain))
       tlv320aic3204_set_gain(band_s[band].l_gain, band_s[band].r_gain);
     // Add delay
     if (DELAY_RESET_PLL_BEFORE)
@@ -618,10 +650,14 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
       // Calculate and set CH0 and CH1 PLL freq
       si5351_setupPLL_freq(SI5351_REG_PLL_A, (uint64_t)ofreq * fdiv, omul);  // set PLLA freq = (ofreq/omul)*fdiv
       si5351_setupPLL_freq(SI5351_REG_PLL_B, (uint64_t) freq * fdiv,  mul);  // set PLLB freq = ( freq/ mul)*fdiv
-      // Setup CH0 and CH1 constant fdiv divider at change
-      if (band_s[current_band].div != band_s[band].div) {
-        si5351_setupMultisynth(OFREQ_CHANNEL, fdiv<<7, 0, 1, rdiv, ods | SI5351_CLK_PLL_SELECT_A);
-        si5351_setupMultisynth( FREQ_CHANNEL, fdiv<<7, 0, 1, rdiv,  ds | SI5351_CLK_PLL_SELECT_B);
+      // Setup CH0 and CH1 constant fdiv divider / drive strength at mode or band change
+      {
+        int ms_changed = band_s[current_band].mode != SI5351_FIXED_MULT ||
+                         band_s[current_band].div  != band_s[band].div;
+        if (ms_changed || band_s[current_band].opow != band_s[band].opow)
+          si5351_setupMultisynth(OFREQ_CHANNEL, fdiv<<7, 0, 1, rdiv, ods | SI5351_CLK_PLL_SELECT_A);
+        if (ms_changed || band_s[current_band].pow  != band_s[band].pow)
+          si5351_setupMultisynth( FREQ_CHANNEL, fdiv<<7, 0, 1, rdiv,  ds | SI5351_CLK_PLL_SELECT_B);
       }
       // Calculate CH2 freq = CLK2_FREQUENCY, depend from calculated before CH1 PLLB = (freq/mul)*fdiv
       si5351_set_frequency_fixedpll(AUDIO_CODEC_CHANNEL, (uint64_t)freq * fdiv, CLK2_FREQUENCY * mul, rdiv, SI5351_CLK_DRIVE_STRENGTH_2MA | SI5351_CLK_PLL_SELECT_B);
@@ -638,6 +674,15 @@ si5351_set_frequency(uint32_t freq, uint8_t drive_strength)
     current_band = band;
     delay = DELAY_BANDCHANGE;
   }
+  if (rf_i2c_failed) {
+    si5351_reset_cache();
+    return -1;
+  }
   current_freq = freq;
   return delay;
+}
+
+int si5351_set_frequency(uint32_t freq, uint8_t drive_strength) {
+  if (freq) requested_freq = freq;
+  return program_frequency(freq, drive_strength, true);
 }

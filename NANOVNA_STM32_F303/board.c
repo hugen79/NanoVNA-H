@@ -63,8 +63,8 @@ const PALConfig pal_default_config = {
 #endif
 
 void boardDFUEnter(void) {
-  __set_MSP(*((uint32_t *)(STM32F303xC_SYSTEM_MEMORY)));
-  ((void (*)(void))(*((uint32_t *)(STM32F303xC_SYSTEM_MEMORY + 4))))(); // jump to DFU
+  *((unsigned long *)BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS) = BOOT_FROM_SYTEM_MEMORY_MAGIC;
+  NVIC_SystemReset();
 }
 
 /*
@@ -73,6 +73,21 @@ void boardDFUEnter(void) {
  * any other initialization.
  */
 void __early_init(void) {
+  if (*((unsigned long *)BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS) == BOOT_FROM_SYTEM_MEMORY_MAGIC) {
+    *((unsigned long *)BOOT_FROM_SYTEM_MEMORY_MAGIC_ADDRESS) = 0;
+    // Map the system bootloader at address zero so its interrupts and vectors work.
+    RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
+    SYSCFG->CFGR1 = (SYSCFG->CFGR1 & ~SYSCFG_CFGR1_MEM_MODE) | SYSCFG_CFGR1_MEM_MODE_0;
+    __DSB();
+    __ISB();
+    __enable_irq();
+    // Leave the ChibiOS process stack and return to the main stack.
+    __set_CONTROL(0);
+    __ISB();
+    __set_MSP(*((uint32_t *)(STM32F303xC_SYSTEM_MEMORY)));
+    ((void (*)(void))(*((uint32_t *)(STM32F303xC_SYSTEM_MEMORY + 4))))();
+    while (1);
+  }
   stm32_clock_init();
 }
 

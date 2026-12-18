@@ -28,6 +28,23 @@
 // Use size optimization (UI not need fast speed, better have smallest size)
 #pragma GCC optimize ("Os")
 
+#ifdef MENU_ZH
+#include "fonts/menu_zh.h"
+// Only tagged menu literals have a second, compact string after the NUL.
+#define BI(en, zh) "\010" en "\0" zh
+#define CHINESE (config._reserved[0] == 0x5a)
+#define LOCAL(en, zh) (CHINESE ? (zh) : (en))
+static const char *menu_text(const char *s) {
+  if (*s != '\010') return s;
+  ++s;
+  return CHINESE ? s + strlen(s) + 1 : s;
+}
+#else
+#define BI(en, zh) en
+#define LOCAL(en, zh) en
+#define menu_text(s) (s)
+#endif
+
 // Hardware UI buttons/touch data / functions
 #define NO_EVENT                    0
 #define EVT_BUTTON_SINGLE_CLICK     0x01
@@ -172,7 +189,8 @@ typedef struct {
 // Max keyboard input length
 #define NUMINPUT_LEN 12
 #if defined(FF_USE_LFN)
-#define TXTINPUT_LEN (FF_MAX_LFN - 4)
+// Keep the typed name within the fixed-size input line on the small screen.
+#define TXTINPUT_LEN (FF_MAX_LFN > 34 ? 30 : (FF_MAX_LFN - 4))
 #else
 #define TXTINPUT_LEN (8)
 #endif
@@ -270,6 +288,7 @@ static uint16_t btn_check(void) {
   // Detect only changed and pressed buttons
   uint16_t button_set = (last_button ^ cur_button) & cur_button;
   last_button_down_ticks = ticks;
+  last_button_repeat_ticks = ticks;
   last_button = cur_button;
 
   if (button_set & BUTTON_PUSH)
@@ -306,7 +325,7 @@ static uint16_t btn_wait_release(void) {
     }
 
     if (dt > BUTTON_DOWN_LONG_TICKS &&
-        ticks > last_button_repeat_ticks) {
+        (int32_t)(ticks - last_button_repeat_ticks) > 0) {
       uint16_t status = 0;
       if (cur_button & BUTTON_DOWN)
         status |= EVT_DOWN | EVT_REPEAT;
@@ -523,7 +542,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     ui_draw_button((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2, LCD_HEIGHT/2-40, MESSAGE_BOX_WIDTH, 60, &b);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 10;
     y = LCD_HEIGHT/2-40 + 5;
-    lcd_drawstring(x, y, header);
+    lcd_drawstring(x, y, "%s", header);
     request_to_redraw(REDRAW_AREA);
   }
   if (text) {  // Draw window
@@ -531,7 +550,7 @@ void ui_message_box(const char *header, const char *text, uint32_t delay) {
     lcd_fill((LCD_WIDTH-MESSAGE_BOX_WIDTH)/2+3, LCD_HEIGHT/2-40+FONT_STR_HEIGHT+8, MESSAGE_BOX_WIDTH-6, 60-FONT_STR_HEIGHT-8-3);
     x = (LCD_WIDTH-MESSAGE_BOX_WIDTH)/2 + 20;
     y = LCD_HEIGHT/2-40 + FONT_STR_HEIGHT + 8 + 14;
-    lcd_drawstring(x, y, text);
+    lcd_drawstring(x, y, "%s", text);
     request_to_redraw(REDRAW_AREA);
   }
 
@@ -730,8 +749,10 @@ static UI_FUNCTION_ADV_CALLBACK(menu_calop_acb) {
   }
   // TODO: Hack! reset button state
   last_button = 0;
-  cal_collect(data);
-  selection = c_list[data].next;
+  if (cal_collect(data))
+    selection = c_list[data].next;
+  else
+    ui_message_box("Calibration", ACQUISITION_UNAVAILABLE, 1000);
 }
 
 static UI_FUNCTION_ADV_CALLBACK(menu_cal_enh_acb) {
@@ -784,8 +805,13 @@ static UI_FUNCTION_ADV_CALLBACK(menu_cal_apply_acb) {
     b->icon = (cal_status&CALSTAT_APPLY) ? BUTTON_ICON_CHECK : BUTTON_ICON_NOCHECK;
     return;
   }
-  // toggle applying correction
-  cal_status ^= CALSTAT_APPLY;
+  // toggle applying correction (allow OFF always; allow ON only if valid completed cal)
+  if (cal_status & CALSTAT_APPLY)
+    cal_status &= ~CALSTAT_APPLY;
+  else if (cal_can_apply(cal_status)) {
+    cal_eterm_defaults();
+    cal_status |= CALSTAT_APPLY;
+  }
   request_to_redraw(REDRAW_CAL_STATUS);
 }
 
@@ -809,10 +835,16 @@ enum {
  MENU_CONFIG_SAVE,
  MENU_CONFIG_RESET,
  MENU_CONFIG_LOAD,
+ MENU_CONFIG_LANGUAGE,
 };
 
 static UI_FUNCTION_CALLBACK(menu_config_cb) {
   switch (data) {
+#ifdef MENU_ZH
+  case MENU_CONFIG_LANGUAGE:
+      config._reserved[0] = CHINESE ? 0 : 0x5a;
+      return; // menu_invoke redraws, SAVE CONFIG persists the selection
+#endif
   case MENU_CONFIG_TOUCH_CAL:
       ui_touch_cal_exec();
       break;
@@ -823,7 +855,10 @@ static UI_FUNCTION_CALLBACK(menu_config_cb) {
       ui_show_version();
       break;
   case MENU_CONFIG_SAVE:
-      config_save();
+      if (config_save() != 0) {
+        ui_message_box("Error", "Save failed", 2000);
+        break;
+      }
       menu_move_back(true);
       return;
   case MENU_CONFIG_RESET:
@@ -859,6 +894,9 @@ static UI_FUNCTION_ADV_CALLBACK(menu_save_acb) {
   }
   if (caldata_save(data) == 0) {
     menu_move_back(true);
+    request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
+  } else {
+    ui_message_box("Error", "Save failed", 2000);
     request_to_redraw(REDRAW_BACKUP | REDRAW_CAL_STATUS);
   }
 }
@@ -1111,7 +1149,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_power_sel_acb) {
   (void)data;
   if (b){
     if (current_props._power != SI5351_CLK_DRIVE_STRENGTH_AUTO)
-      plot_printf(b->label, sizeof(b->label), "POWER" R_LINK_COLOR "  %um" S_AMPER, 2+current_props._power*2);
+      plot_printf(b->label, sizeof(b->label), LOCAL("POWER" R_LINK_COLOR "  %um" S_AMPER, Z_power R_LINK_COLOR " %um" S_AMPER), 2+current_props._power*2);
     return;
   }
   menu_push_submenu(menu_power);
@@ -1190,6 +1228,9 @@ static UI_FUNCTION_CALLBACK(menu_auto_scale_cb) {
 static UI_FUNCTION_ADV_CALLBACK(menu_pause_acb) {
   (void)data;
   if (b){
+#ifdef MENU_ZH
+    if (CHINESE) strcpy(b->label, (sweep_mode & SWEEP_ENABLE) ? Z_pause : Z_resume);
+#endif
     b->p1.text = (sweep_mode & SWEEP_ENABLE) ? "PAUSE" : "RESUME";
     b->icon = (sweep_mode & SWEEP_ENABLE) ? BUTTON_ICON_NOCHECK : BUTTON_ICON_CHECK;
     return;
@@ -1255,7 +1296,7 @@ static UI_FUNCTION_ADV_CALLBACK(menu_marker_tracking_acb) {
 }
 
 #ifdef __VNA_MEASURE_MODULE__
-extern const menuitem_t *menu_measure_list[];
+extern const menuitem_t *const menu_measure_list[];
 static UI_FUNCTION_ADV_CALLBACK(menu_measure_acb) {
   if (b){
     b->icon = current_props._measure == data ? BUTTON_ICON_GROUP_CHECKED : BUTTON_ICON_GROUP;
@@ -1504,15 +1545,16 @@ static FILE_LOAD_CALLBACK(load_snp) {
       else if (j < line_size) line[j++] = (char)c; // Store
     }
   }
-  if (count != 0) { // Points count not zero, so apply data to traces
-    pause_sweep();
-    current_props._electrical_delay[0] = 0.0f; // Reset delays
-    current_props._electrical_delay[1] = 0.0f; // Reset delays
-    current_props._sweep_points = count;
-    set_sweep_frequency(ST_START, start);
-    set_sweep_frequency(ST_STOP, stop);
-    request_to_redraw(REDRAW_PLOT);
-  }
+  if (count < SWEEP_POINTS_MIN)
+    return "Format err";
+  pause_sweep();
+  sweep_mode &= ~SWEEP_SCAN_GRID;
+  current_props._electrical_delay[0] = 0.0f; // Reset delays
+  current_props._electrical_delay[1] = 0.0f; // Reset delays
+  current_props._sweep_points = count;
+  set_sweep_frequency(ST_START, start);
+  set_sweep_frequency(ST_STOP, stop);
+  request_to_redraw(REDRAW_PLOT);
   return NULL;
 }
 
@@ -1592,7 +1634,7 @@ static FILE_LOAD_CALLBACK(load_bmp) {
     swap_bytes(buf_16, LCD_WIDTH);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3*FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 
@@ -1675,6 +1717,13 @@ static const uint8_t tif_header[] = {
                                                           //   After Image data
 };
 
+static inline void tiff_rgb888(uint16_t color, uint8_t *dst) {
+  unsigned r = color >> 11, g = (color >> 5) & 63, b = color & 31;
+  dst[0] = (r << 3) | (r >> 2);
+  dst[1] = (g << 2) | (g >> 4);
+  dst[2] = (b << 3) | (b >> 2);
+}
+
 static FILE_SAVE_CALLBACK(save_tiff) {
   (void)format;
   UINT size;
@@ -1691,10 +1740,8 @@ static FILE_SAVE_CALLBACK(save_tiff) {
     // Convert to RGB888
     for (int x = LCD_WIDTH - 1; x >= 0; x--) {
       uint16_t color = (buf_16[x] << 8) | (buf_16[x] >> 8);
-      buf_8[3*x + 0] = (color>>8) & 0xF8;// if (buf_8[3*x + 0] < 0) buf_8[3*x + 0]+= 7;
-      buf_8[3*x + 1] = (color>>3) & 0xFC;// if (buf_8[3*x + 1] < 0) buf_8[3*x + 1]+= 3;
-      buf_8[3*x + 2] = (color<<3) & 0xF8;// if (buf_8[3*x + 2] < 0) buf_8[3*x + 2]+= 7;
-  }
+      tiff_rgb888(color, (uint8_t *)buf_8 + 3*x);
+    }
     size = packbits(buf_8, (char *)buf_16, LCD_WIDTH * 3);
     res = f_write(f, buf_16, size, &size);
     lcd_fill(LCD_WIDTH-1, y, 1, 1);
@@ -1731,7 +1778,7 @@ static FILE_LOAD_CALLBACK(load_tiff) {
       buf_16[x] = RGB565(buf_8[3 * x + 0], buf_8[3 * x + 1], buf_8[3 * x + 2]);
     lcd_bulk(0, y, LCD_WIDTH, 1);
   }
-  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT,  fno->fname);
+  lcd_printf(0, LCD_HEIGHT - 3 * FONT_STR_HEIGHT, "%s", fno->fname);
   return NULL;
 }
 #endif
@@ -1741,6 +1788,7 @@ static FILE_LOAD_CALLBACK(load_tiff) {
 //=====================================================================================================
 static FILE_SAVE_CALLBACK(save_cal) {
   (void)format;
+  restore_sweep_grid();
   UINT size;
   const char *src = (char*)&current_props;
   const uint32_t total = sizeof(current_props);
@@ -1783,22 +1831,7 @@ static FILE_SAVE_CALLBACK(save_bin) {
 static FILE_LOAD_CALLBACK(load_cmd) {
   (void)fno;
   (void)format;
-  UINT size, i, j = 0;
-  const int buffer_size = 256;
-  const int line_size = 128;
-  char *buf_8 = (char *)spi_buffer; // must be greater then buffer_size + line_size
-  char *line  = buf_8 + buffer_size;
-  while (f_read(f, buf_8, buffer_size, &size) == FR_OK && size > 0) {
-    for (i = 0; i < size; i++) {
-      uint8_t c = buf_8[i];
-      if (c == '\r') {                             // New line (Enter)
-        line[j] = 0; j = 0;
-        VNAShell_executeCMDLine(line);
-      }
-      else if (c < 0x20) continue;                 // Others (skip)
-      else if (j < line_size) line[j++] = (char)c; // Store
-    }
-  }return NULL;
+  return sd_run_script(f, 128) ? NULL : "Script error";
 }
 #endif
 
@@ -1880,7 +1913,8 @@ static void ui_save_file(char *name, uint8_t format) {
 //    systime_t t = chVTGetSystemTimeX();
     res = save(fs_file, format);
 //    lcd_printfV(1, 1, "%d\n", chVTGetSystemTimeX() - t);
-    f_close(fs_file);
+    FRESULT close_res = sd_close_file();
+    if (res == FR_OK) res = close_res;
 //    time = chVTGetSystemTimeX() - time;
 //    shell_printf("Total time: %dms (write %d byte/sec)\r\n", time/10, total_size*10000/time);
   }
@@ -1935,6 +1969,13 @@ static UI_FUNCTION_ADV_CALLBACK(menu_band_sel_acb) {
 #if STORED_TRACES > 0
 static UI_FUNCTION_ADV_CALLBACK(menu_stored_trace_acb) {
   if (b){
+#ifdef MENU_ZH
+    if (CHINESE) {
+      const char *action = getStoredTraces() & (1<<data) ? Z_clear : Z_store;
+      plot_printf(b->label, sizeof(b->label), "%s %c", action, 'A' + data);
+      return;
+    }
+#endif
     b->p1.text = getStoredTraces() & (1<<data) ? "CLEAR" : "STORE";
     return;
   }
@@ -1959,88 +2000,88 @@ static const menuitem_t menu_back[] = {
 #ifdef __USE_SD_CARD__
 #ifdef __SD_FILE_BROWSER__
 static const menuitem_t menu_sdcard_browse[] = {
-  { MT_CALLBACK, FMT_BMP_FILE, "LOAD\nSCREENSHOT", menu_sdcard_browse_cb },
-  { MT_CALLBACK, FMT_S1P_FILE, "LOAD S1P", menu_sdcard_browse_cb },
-  { MT_CALLBACK, FMT_S2P_FILE, "LOAD S2P", menu_sdcard_browse_cb },
-  { MT_CALLBACK, FMT_CAL_FILE, "LOAD CAL", menu_sdcard_browse_cb },
+  { MT_CALLBACK, FMT_BMP_FILE, BI("LOAD\nSCREENSHOT", Z_loadshot), menu_sdcard_browse_cb },
+  { MT_CALLBACK, FMT_S1P_FILE, BI("LOAD S1P", Z_load1), menu_sdcard_browse_cb },
+  { MT_CALLBACK, FMT_S2P_FILE, BI("LOAD S2P", Z_load2), menu_sdcard_browse_cb },
+  { MT_CALLBACK, FMT_CAL_FILE, BI("LOAD CAL", Z_loadcal), menu_sdcard_browse_cb },
   { MT_NEXT,     0, NULL, menu_back } // next-> menu_back
 };
 #endif
 
 static const menuitem_t menu_sdcard[] = {
 #ifdef __SD_FILE_BROWSER__
-  { MT_SUBMENU,              0, "LOAD",       menu_sdcard_browse },
+  { MT_SUBMENU,              0, BI("LOAD", Z_load),       menu_sdcard_browse },
 #endif
-  { MT_CALLBACK, FMT_S1P_FILE, "SAVE S1P",   menu_sdcard_cb },
-  { MT_CALLBACK, FMT_S2P_FILE, "SAVE S2P",   menu_sdcard_cb },
-  { MT_CALLBACK, FMT_BMP_FILE, "SCREENSHOT", menu_sdcard_cb },
-  { MT_CALLBACK, FMT_CAL_FILE, "SAVE\nCALIBRATION", menu_sdcard_cb },
-  { MT_ADV_CALLBACK, VNA_MODE_AUTO_NAME, "AUTO NAME", menu_vna_mode_acb},
+  { MT_CALLBACK, FMT_S1P_FILE, BI("SAVE S1P", Z_save1),   menu_sdcard_cb },
+  { MT_CALLBACK, FMT_S2P_FILE, BI("SAVE S2P", Z_save2),   menu_sdcard_cb },
+  { MT_CALLBACK, FMT_BMP_FILE, BI("SCREENSHOT", Z_shot), menu_sdcard_cb },
+  { MT_CALLBACK, FMT_CAL_FILE, BI("SAVE\nCALIBRATION", Z_savecal), menu_sdcard_cb },
+  { MT_ADV_CALLBACK, VNA_MODE_AUTO_NAME, BI("AUTO NAME", Z_autoname), menu_vna_mode_acb},
 #ifdef __SD_CARD_DUMP_TIFF__
-  { MT_ADV_CALLBACK, VNA_MODE_TIFF, "IMAGE FORMAT\n " R_LINK_COLOR "%s", menu_vna_mode_acb },
+  { MT_ADV_CALLBACK, VNA_MODE_TIFF, BI("IMAGE FORMAT\n " R_LINK_COLOR "%s", Z_image "\n" R_LINK_COLOR "%s"), menu_vna_mode_acb },
 #endif
   { MT_NEXT,     0, NULL, menu_back } // next-> menu_back
 };
 #endif
 
 static const menuitem_t menu_calop[] = {
-  { MT_ADV_CALLBACK, CAL_OPEN,  "OPEN",  menu_calop_acb },
-  { MT_ADV_CALLBACK, CAL_SHORT, "SHORT", menu_calop_acb },
-  { MT_ADV_CALLBACK, CAL_LOAD,  "LOAD",  menu_calop_acb },
-  { MT_ADV_CALLBACK, CAL_ISOLN, "ISOLN", menu_calop_acb },
-  { MT_ADV_CALLBACK, CAL_THRU,  "THRU",  menu_calop_acb },
+  { MT_ADV_CALLBACK, CAL_OPEN,  BI("OPEN", Z_open),  menu_calop_acb },
+  { MT_ADV_CALLBACK, CAL_SHORT, BI("SHORT", Z_short), menu_calop_acb },
+  { MT_ADV_CALLBACK, CAL_LOAD,  BI("LOAD", Z_loadstd),  menu_calop_acb },
+  { MT_ADV_CALLBACK, CAL_ISOLN, BI("ISOLN", Z_isolation), menu_calop_acb },
+  { MT_ADV_CALLBACK, CAL_THRU,  BI("THRU", Z_thru),  menu_calop_acb },
 //{ MT_ADV_CALLBACK, KM_EDELAY, "E-DELAY", menu_keyboard_acb },
-  { MT_CALLBACK, 0,             "DONE",  menu_caldone_cb },
-  { MT_CALLBACK, 1,             "DONE IN RAM",  menu_caldone_cb },
+  { MT_CALLBACK, 0,             BI("DONE", Z_done),  menu_caldone_cb },
+  { MT_CALLBACK, 1,             BI("DONE IN RAM", Z_ram),  menu_caldone_cb },
   { MT_NEXT,     0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_save[] = {
-  { MT_ADV_CALLBACK, 0, "Empty %d", menu_save_acb },//87632
-  { MT_ADV_CALLBACK, 1, "Empty %d", menu_save_acb },
-  { MT_ADV_CALLBACK, 2, "Empty %d", menu_save_acb },
+  { MT_ADV_CALLBACK, 0, BI("Empty %d", Z_empty), menu_save_acb },//87632
+  { MT_ADV_CALLBACK, 1, BI("Empty %d", Z_empty), menu_save_acb },
+  { MT_ADV_CALLBACK, 2, BI("Empty %d", Z_empty), menu_save_acb },
 #if SAVEAREA_MAX > 3
-  { MT_ADV_CALLBACK, 3, "Empty %d", menu_save_acb },
+  { MT_ADV_CALLBACK, 3, BI("Empty %d", Z_empty), menu_save_acb },
 #endif
 #if SAVEAREA_MAX > 4
-  { MT_ADV_CALLBACK, 4, "Empty %d", menu_save_acb },
+  { MT_ADV_CALLBACK, 4, BI("Empty %d", Z_empty), menu_save_acb },
 #endif
 #if SAVEAREA_MAX > 5
-  { MT_ADV_CALLBACK, 5, "Empty %d", menu_save_acb },
+  { MT_ADV_CALLBACK, 5, BI("Empty %d", Z_empty), menu_save_acb },
 #endif
 #if SAVEAREA_MAX > 6
-  { MT_ADV_CALLBACK, 6, "Empty %d", menu_save_acb },
+  { MT_ADV_CALLBACK, 6, BI("Empty %d", Z_empty), menu_save_acb },
 #endif
 #ifdef __SD_FILE_BROWSER__
-  { MT_CALLBACK, FMT_CAL_FILE, "SAVE TO\n SD CARD", menu_sdcard_cb },
+  { MT_CALLBACK, FMT_CAL_FILE, BI("SAVE TO\n SD CARD", Z_tosd), menu_sdcard_cb },
 #endif
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_recall[] = {
-  { MT_ADV_CALLBACK, 0, "Empty %d", menu_recall_acb },
-  { MT_ADV_CALLBACK, 1, "Empty %d", menu_recall_acb },
-  { MT_ADV_CALLBACK, 2, "Empty %d", menu_recall_acb },
+  { MT_ADV_CALLBACK, 0, BI("Empty %d", Z_empty), menu_recall_acb },
+  { MT_ADV_CALLBACK, 1, BI("Empty %d", Z_empty), menu_recall_acb },
+  { MT_ADV_CALLBACK, 2, BI("Empty %d", Z_empty), menu_recall_acb },
 #if SAVEAREA_MAX > 3
-  { MT_ADV_CALLBACK, 3, "Empty %d", menu_recall_acb },
+  { MT_ADV_CALLBACK, 3, BI("Empty %d", Z_empty), menu_recall_acb },
 #endif
 #if SAVEAREA_MAX > 4
-  { MT_ADV_CALLBACK, 4, "Empty %d", menu_recall_acb },
+  { MT_ADV_CALLBACK, 4, BI("Empty %d", Z_empty), menu_recall_acb },
 #endif
 #if SAVEAREA_MAX > 5
-  { MT_ADV_CALLBACK, 5, "Empty %d", menu_recall_acb },
+  { MT_ADV_CALLBACK, 5, BI("Empty %d", Z_empty), menu_recall_acb },
 #endif
 #if SAVEAREA_MAX > 6
-  { MT_ADV_CALLBACK, 6, "Empty %d", menu_recall_acb },
+  { MT_ADV_CALLBACK, 6, BI("Empty %d", Z_empty), menu_recall_acb },
 #endif
 #ifdef __SD_FILE_BROWSER__
-  { MT_CALLBACK, FMT_CAL_FILE, "LOAD FROM\n SD CARD", menu_sdcard_browse_cb },
+  { MT_CALLBACK, FMT_CAL_FILE, BI("LOAD FROM\n SD CARD", Z_fromsd), menu_sdcard_browse_cb },
 #endif
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_power[] = {
-  { MT_ADV_CALLBACK, SI5351_CLK_DRIVE_STRENGTH_AUTO, "AUTO",  menu_power_acb },
+  { MT_ADV_CALLBACK, SI5351_CLK_DRIVE_STRENGTH_AUTO, BI("AUTO", Z_auto),  menu_power_acb },
   { MT_ADV_CALLBACK, SI5351_CLK_DRIVE_STRENGTH_2MA, "%u m" S_AMPER, menu_power_acb },
   { MT_ADV_CALLBACK, SI5351_CLK_DRIVE_STRENGTH_4MA, "%u m" S_AMPER, menu_power_acb },
   { MT_ADV_CALLBACK, SI5351_CLK_DRIVE_STRENGTH_6MA, "%u m" S_AMPER, menu_power_acb },
@@ -2049,13 +2090,13 @@ const menuitem_t menu_power[] = {
 };
 
 const menuitem_t menu_cal[] = {
-  { MT_SUBMENU,      0, "CALIBRATE",     menu_calop },
-  { MT_ADV_CALLBACK, 0, "POWER  AUTO",   menu_power_sel_acb },
-  { MT_SUBMENU,      0, "SAVE",          menu_save },
-  { MT_ADV_CALLBACK, 0, "RANGE",         menu_cal_range_acb },
-  { MT_CALLBACK,     0, "RESET",         menu_cal_reset_cb },
-  { MT_ADV_CALLBACK, 0, "APPLY",         menu_cal_apply_acb },
-  { MT_ADV_CALLBACK, 0, "ENHANCED\nRESPONSE", menu_cal_enh_acb},
+  { MT_SUBMENU,      0, BI("CALIBRATE", Z_calibrate),     menu_calop },
+  { MT_ADV_CALLBACK, 0, BI("POWER  AUTO", Z_powerauto),   menu_power_sel_acb },
+  { MT_SUBMENU,      0, BI("SAVE", Z_save),          menu_save },
+  { MT_ADV_CALLBACK, 0, BI("RANGE", Z_range),         menu_cal_range_acb },
+  { MT_CALLBACK,     0, BI("RESET", Z_reset),         menu_cal_reset_cb },
+  { MT_ADV_CALLBACK, 0, BI("APPLY", Z_apply),         menu_cal_apply_acb },
+  { MT_ADV_CALLBACK, 0, BI("ENHANCED\nRESPONSE", Z_enhanced), menu_cal_enh_acb},
 #ifdef __VNA_Z_RENORMALIZATION__
   { MT_ADV_CALLBACK, KM_CAL_LOAD_R, "STANDARD\nLOAD R " R_LINK_COLOR "%bF" S_OHM, menu_keyboard_acb},
 #endif
@@ -2063,10 +2104,10 @@ const menuitem_t menu_cal[] = {
 };
 
 const menuitem_t menu_trace[] = {
-  { MT_ADV_CALLBACK, 0, "TRACE %d", menu_trace_acb },
-  { MT_ADV_CALLBACK, 1, "TRACE %d", menu_trace_acb },
-  { MT_ADV_CALLBACK, 2, "TRACE %d", menu_trace_acb },
-  { MT_ADV_CALLBACK, 3, "TRACE %d", menu_trace_acb },
+  { MT_ADV_CALLBACK, 0, BI("TRACE %d", Z_tracen), menu_trace_acb },
+  { MT_ADV_CALLBACK, 1, BI("TRACE %d", Z_tracen), menu_trace_acb },
+  { MT_ADV_CALLBACK, 2, BI("TRACE %d", Z_tracen), menu_trace_acb },
+  { MT_ADV_CALLBACK, 3, BI("TRACE %d", Z_tracen), menu_trace_acb },
 #if STORED_TRACES == 1
   { MT_ADV_CALLBACK, 0, "%s TRACE", menu_stored_trace_acb},
 #elif STORED_TRACES > 1
@@ -2080,88 +2121,104 @@ const menuitem_t menu_trace[] = {
 };
 
 const menuitem_t menu_format4[] = {
-  { MT_ADV_CALLBACK, F_S21|TRC_Rser,   "SERIES R",   menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_Xser,   "SERIES X",   menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_Zser,   "SERIES |Z|", menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_Rsh,    "SHUNT R",    menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_Xsh,    "SHUNT X",    menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_Zsh,    "SHUNT |Z|",  menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Rser,   BI("SERIES R", Z_series " R"),   menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Xser,   BI("SERIES X", Z_series " X"),   menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Zser,   BI("SERIES |Z|", Z_series " |Z|"), menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Rsh,    BI("SHUNT R", Z_parallel " R"),    menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Xsh,    BI("SHUNT X", Z_parallel " X"),    menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_Zsh,    BI("SHUNT |Z|", Z_parallel " |Z|"),  menu_format_acb },
   { MT_ADV_CALLBACK, F_S21|TRC_Qs21,   "Q FACTOR",   menu_format_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_formatS21[] = {
-  { MT_ADV_CALLBACK, F_S21|TRC_LOGMAG, "LOGMAG",      menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_PHASE,  "PHASE",       menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_DELAY,  "DELAY",       menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_LOGMAG, BI("LOGMAG", Z_logmag),      menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_PHASE,  BI("PHASE", Z_phase),       menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_DELAY,  BI("DELAY", Z_delay),       menu_format_acb },
   { MT_ADV_CALLBACK, F_S21|TRC_SMITH,  "SMITH",       menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_POLAR,  "POLAR",       menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_LINEAR, "LINEAR",      menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_REAL,   "REAL",        menu_format_acb },
-  { MT_ADV_CALLBACK, F_S21|TRC_IMAG,   "IMAG",        menu_format_acb },
-  { MT_SUBMENU,          0, S_RARROW " MORE",     menu_format4 },
+  { MT_ADV_CALLBACK, F_S21|TRC_POLAR,  BI("POLAR", Z_polar),       menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_LINEAR, BI("LINEAR", Z_linear),      menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_REAL,   BI("REAL", Z_real),        menu_format_acb },
+  { MT_ADV_CALLBACK, F_S21|TRC_IMAG,   BI("IMAG", Z_imag),        menu_format_acb },
+  { MT_SUBMENU,          0, BI(S_RARROW " MORE", Z_more),     menu_format4 },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_format3[] = {
   { MT_ADV_CALLBACK, F_S11|TRC_ZPHASE, "Z PHASE",    menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Cs,     "SERIES C",   menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Ls,     "SERIES L",   menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Rp,     "PARALLEL R", menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Xp,     "PARALLEL X", menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Cp,     "PARALLEL C", menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_Lp,     "PARALLEL L", menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Cs,     BI("SERIES C", Z_series " C"),   menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Ls,     BI("SERIES L", Z_series " L"),   menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Rp,     BI("PARALLEL R", Z_parallel " R"), menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Xp,     BI("PARALLEL X", Z_parallel " X"), menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Cp,     BI("PARALLEL C", Z_parallel " C"), menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_Lp,     BI("PARALLEL L", Z_parallel " L"), menu_format_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_format2[] = {
-  { MT_ADV_CALLBACK, F_S11|TRC_POLAR,  "POLAR",       menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_LINEAR, "LINEAR",      menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_REAL,   "REAL",        menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_IMAG,   "IMAG",        menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_POLAR,  BI("POLAR", Z_polar),       menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_LINEAR, BI("LINEAR", Z_linear),      menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_REAL,   BI("REAL", Z_real),        menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_IMAG,   BI("IMAG", Z_imag),        menu_format_acb },
   { MT_ADV_CALLBACK, F_S11|TRC_Q,      "Q FACTOR",    menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_G,      "CONDUCTANCE", menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_B,      "SUSCEPTANCE", menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_G,      BI("CONDUCTANCE", Z_conduct), menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_B,      BI("SUSCEPTANCE", Z_suscept), menu_format_acb },
   { MT_ADV_CALLBACK, F_S11|TRC_Y,      "|Y|",         menu_format_acb },
-  { MT_SUBMENU,         0, S_RARROW " MORE",     menu_format3 },
+  { MT_SUBMENU,         0, BI(S_RARROW " MORE", Z_more),     menu_format3 },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_formatS11[] = {
-  { MT_ADV_CALLBACK, F_S11|TRC_LOGMAG, "LOGMAG",       menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_PHASE,  "PHASE",        menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_DELAY,  "DELAY",        menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_LOGMAG, BI("LOGMAG", Z_logmag),       menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_PHASE,  BI("PHASE", Z_phase),        menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_DELAY,  BI("DELAY", Z_delay),        menu_format_acb },
   { MT_ADV_CALLBACK, F_S11|TRC_SMITH,  "SMITH",        menu_format_acb },
   { MT_ADV_CALLBACK, F_S11|TRC_SWR,    "SWR",          menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_R,      "RESISTANCE",   menu_format_acb },
-  { MT_ADV_CALLBACK, F_S11|TRC_X,      "REACTANCE",    menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_R,      BI("RESISTANCE", Z_res),   menu_format_acb },
+  { MT_ADV_CALLBACK, F_S11|TRC_X,      BI("REACTANCE", Z_react),    menu_format_acb },
   { MT_ADV_CALLBACK, F_S11|TRC_Z,      "|Z|",          menu_format_acb },
-  { MT_SUBMENU,          0, S_RARROW " MORE",     menu_format2 },
+  { MT_SUBMENU,          0, BI(S_RARROW " MORE", Z_more),     menu_format2 },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
+static UI_FUNCTION_ADV_CALLBACK(menu_atrace_acb) {
+  (void)data;
+  int t = current_trace;
+  if (t == TRACE_INVALID) return;
+  if (b) {
+    b->bg = LCD_TRACE_1_COLOR + t;
+    plot_printf(b->label, sizeof(b->label), LOCAL("TRACE %d", Z_tracen), t);
+    return;
+  }
+  do {
+    if (++t == TRACES_MAX) t = 0;
+    if (trace[t].enabled) { set_active_trace(t); break; }
+  } while (t != current_trace);
+}
+
 const menuitem_t menu_scale[] = {
-  { MT_CALLBACK,     0,            "AUTO SCALE",          menu_auto_scale_cb },
-  { MT_ADV_CALLBACK, KM_TOP,       "TOP",                 menu_scale_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_BOTTOM,    "BOTTOM",              menu_scale_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_SCALE,     "SCALE/DIV",           menu_scale_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_REFPOS,    "REFERENCE\nPOSITION", menu_scale_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_EDELAY,    "E-DELAY",             menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_S21OFFSET, "S21 OFFSET\n " R_LINK_COLOR "%b.3F" S_dB, menu_keyboard_acb },
+  { MT_ADV_CALLBACK, 0,            BI("TRACE", Z_trace),                   menu_atrace_acb },
+  { MT_CALLBACK,     0,            BI("AUTO SCALE", Z_autoscale),          menu_auto_scale_cb },
+  { MT_ADV_CALLBACK, KM_TOP,       BI("TOP", Z_top),                 menu_scale_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_BOTTOM,    BI("BOTTOM", Z_bottom),              menu_scale_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_SCALE,     BI("SCALE/DIV", Z_scale),           menu_scale_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_REFPOS,    BI("REFERENCE\nPOSITION", Z_ref), menu_scale_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_EDELAY,    BI("E-DELAY", Z_edelay),             menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_S21OFFSET, BI("S21 OFFSET\n " R_LINK_COLOR "%b.3F" S_dB, Z_offset "\n" R_LINK_COLOR "%b.3F" S_dB), menu_keyboard_acb },
 #ifdef __USE_GRID_VALUES__
-  { MT_ADV_CALLBACK, VNA_MODE_SHOW_GRID, "SHOW GRID\nVALUES", menu_vna_mode_acb },
-  { MT_ADV_CALLBACK, VNA_MODE_DOT_GRID , "DOT GRID",          menu_vna_mode_acb },
+  { MT_ADV_CALLBACK, VNA_MODE_SHOW_GRID, BI("SHOW GRID\nVALUES", Z_grid), menu_vna_mode_acb },
+  { MT_ADV_CALLBACK, VNA_MODE_DOT_GRID , BI("DOT GRID", Z_dot),          menu_vna_mode_acb },
 #endif
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_transform[] = {
-  { MT_ADV_CALLBACK, 0,                       "TRANSFORM\n%s",      menu_transform_acb },
-  { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_IMPULSE, "LOW PASS\nIMPULSE",  menu_transform_filter_acb },
-  { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_STEP,    "LOW PASS\nSTEP",     menu_transform_filter_acb },
-  { MT_ADV_CALLBACK, TD_FUNC_BANDPASS,        "BANDPASS",           menu_transform_filter_acb },
-  { MT_ADV_CALLBACK, 0,                       "WINDOW\n " R_LINK_COLOR "%s", menu_transform_window_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, 0,                       BI("TRANSFORM\n%s", Z_transform "\n%s"),      menu_transform_acb },
+  { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_IMPULSE, BI("LOW PASS\nIMPULSE", Z_impulse),  menu_transform_filter_acb },
+  { MT_ADV_CALLBACK, TD_FUNC_LOWPASS_STEP,    BI("LOW PASS\nSTEP", Z_step),     menu_transform_filter_acb },
+  { MT_ADV_CALLBACK, TD_FUNC_BANDPASS,        BI("BANDPASS", Z_bandpass),           menu_transform_filter_acb },
+  { MT_ADV_CALLBACK, 0,                       BI("WINDOW\n " R_LINK_COLOR "%s", Z_window "\n" R_LINK_COLOR "%s"), menu_transform_window_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,      BI("VELOCITY F.\n " R_LINK_COLOR "%d%%", Z_velocity "\n" R_LINK_COLOR "%d%%"), menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2195,8 +2252,8 @@ const menuitem_t menu_bandwidth[] = {
 
 #ifdef __USE_SMOOTH__
 const menuitem_t menu_smooth_count[] = {
-  { MT_ADV_CALLBACK, VNA_MODE_SMOOTH, "SMOOTH\n " R_LINK_COLOR "%s avg",menu_vna_mode_acb },
-  { MT_ADV_CALLBACK, 0, "SMOOTH\nOFF",menu_smooth_acb },
+  { MT_ADV_CALLBACK, VNA_MODE_SMOOTH, BI("SMOOTH\n " R_LINK_COLOR "%s avg", Z_smooth "\n" R_LINK_COLOR "%s avg"),menu_vna_mode_acb },
+  { MT_ADV_CALLBACK, 0, BI("SMOOTH\nOFF", Z_smoothoff),menu_smooth_acb },
   { MT_ADV_CALLBACK, 1, "x%d", menu_smooth_acb },
   { MT_ADV_CALLBACK, 2, "x%d", menu_smooth_acb },
   { MT_ADV_CALLBACK, 4, "x%d", menu_smooth_acb },
@@ -2207,15 +2264,15 @@ const menuitem_t menu_smooth_count[] = {
 #endif
 
 const menuitem_t menu_display[] = {
-  { MT_ADV_CALLBACK, 0, "TRACE",                               menu_traces_acb },
-  { MT_SUBMENU,      0, "FORMAT\n S11 (REFL)",                 menu_formatS11 },
-  { MT_SUBMENU,      0, "FORMAT\n S21 (THRU)",                 menu_formatS21 },
-  { MT_ADV_CALLBACK, 0, "CHANNEL\n " R_LINK_COLOR "%s",        menu_channel_acb },
-  { MT_SUBMENU,      0, "SCALE",                               menu_scale },
-  { MT_SUBMENU,      0, "TRANSFORM",                           menu_transform },
-  { MT_ADV_CALLBACK, 0, "IF BANDWIDTH\n " R_LINK_COLOR "%u" S_Hz, menu_bandwidth_sel_acb },
+  { MT_ADV_CALLBACK, 0, BI("TRACE", Z_trace),                               menu_traces_acb },
+  { MT_SUBMENU,      0, BI("FORMAT\n S11 (REFL)", Z_format " S11"),                 menu_formatS11 },
+  { MT_SUBMENU,      0, BI("FORMAT\n S21 (THRU)", Z_format " S21"),                 menu_formatS21 },
+  { MT_ADV_CALLBACK, 0, BI("CHANNEL\n " R_LINK_COLOR "%s", Z_channel "\n" R_LINK_COLOR "%s"),        menu_channel_acb },
+  { MT_SUBMENU,      0, BI("SCALE", Z_scale),                               menu_scale },
+  { MT_SUBMENU,      0, BI("TRANSFORM", Z_transform),                           menu_transform },
+  { MT_ADV_CALLBACK, 0, BI("IF BANDWIDTH\n " R_LINK_COLOR "%u" S_Hz, Z_bandwidth "\n" R_LINK_COLOR "%u" S_Hz), menu_bandwidth_sel_acb },
 #ifdef __USE_SMOOTH__
-  { MT_SUBMENU,      0, "DATA SMOOTH",                         menu_smooth_count },
+  { MT_SUBMENU,      0, BI("DATA SMOOTH", Z_smooth),                         menu_smooth_count },
 #endif
 #ifdef __VNA_Z_RENORMALIZATION__
   { MT_ADV_CALLBACK, KM_Z_PORT, "PORT-Z\n " R_LINK_COLOR "50 " S_RARROW "%bF" S_OHM, menu_keyboard_acb},
@@ -2224,69 +2281,69 @@ const menuitem_t menu_display[] = {
 };
 
 const menuitem_t menu_sweep_points[] = {
-  { MT_ADV_CALLBACK, KM_POINTS, "SET POINTS\n " R_LINK_COLOR "%d", (const void *)menu_keyboard_acb },
-  { MT_ADV_CALLBACK, 0, "%d point", menu_points_acb },
+  { MT_ADV_CALLBACK, KM_POINTS, BI("SET POINTS\n " R_LINK_COLOR "%d", Z_points "\n" R_LINK_COLOR "%d"), (const void *)menu_keyboard_acb },
+  { MT_ADV_CALLBACK, 0, BI("%d point", Z_point), menu_points_acb },
 #if POINTS_SET_COUNT > 1
-  { MT_ADV_CALLBACK, 1, "%d point", menu_points_acb },
+  { MT_ADV_CALLBACK, 1, BI("%d point", Z_point), menu_points_acb },
 #endif
 #if POINTS_SET_COUNT > 2
-  { MT_ADV_CALLBACK, 2, "%d point", menu_points_acb },
+  { MT_ADV_CALLBACK, 2, BI("%d point", Z_point), menu_points_acb },
 #endif
 #if POINTS_SET_COUNT > 3
-  { MT_ADV_CALLBACK, 3, "%d point", menu_points_acb },
+  { MT_ADV_CALLBACK, 3, BI("%d point", Z_point), menu_points_acb },
 #endif
 #if POINTS_SET_COUNT > 4
-  { MT_ADV_CALLBACK, 4, "%d point", menu_points_acb },
+  { MT_ADV_CALLBACK, 4, BI("%d point", Z_point), menu_points_acb },
 #endif
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_stimulus[] = {
-  { MT_ADV_CALLBACK, KM_START,  "START",         menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_STOP,   "STOP",          menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_CENTER, "CENTER",        menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_SPAN,   "SPAN",          menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_CW,     "CW FREQ",       menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_STEP,   "FREQ STEP\n " R_LINK_COLOR "%bF" S_Hz, menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_VAR,    "JOG STEP\n " R_LINK_COLOR "AUTO",      menu_keyboard_acb },
-  { MT_ADV_CALLBACK,      0,    "SWEEP POINTS\n " R_LINK_COLOR "%u",  menu_points_sel_acb },
+  { MT_ADV_CALLBACK, KM_START,  BI("START", Z_start),         menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_STOP,   BI("STOP", Z_stop),          menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_CENTER, BI("CENTER", Z_center),        menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_SPAN,   BI("SPAN", Z_span),          menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_CW,     BI("CW FREQ", Z_cw),       menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_STEP,   BI("FREQ STEP\n " R_LINK_COLOR "%bF" S_Hz, Z_freqstep "\n" R_LINK_COLOR "%bF" S_Hz), menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VAR,    BI("JOG STEP\n " R_LINK_COLOR "AUTO", Z_jog "\n" R_LINK_COLOR "AUTO"), menu_keyboard_acb },
+  { MT_ADV_CALLBACK,      0,    BI("SWEEP POINTS\n " R_LINK_COLOR "%u", Z_sweeppts "\n" R_LINK_COLOR "%u"),  menu_points_sel_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_marker_sel[] = {
-  { MT_ADV_CALLBACK, 0, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 0, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #if MARKERS_MAX >=2
-  { MT_ADV_CALLBACK, 1, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 1, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=3
-  { MT_ADV_CALLBACK, 2, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 2, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=4
-  { MT_ADV_CALLBACK, 3, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 3, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=5
-  { MT_ADV_CALLBACK, 4, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 4, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=6
-  { MT_ADV_CALLBACK, 5, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 5, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=7
-  { MT_ADV_CALLBACK, 6, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 6, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
 #if MARKERS_MAX >=8
-  { MT_ADV_CALLBACK, 7, "MARKER %d", menu_marker_sel_acb },
+  { MT_ADV_CALLBACK, 7, BI("MARKER %d", Z_markern), menu_marker_sel_acb },
 #endif
-  { MT_CALLBACK, 0,     "ALL OFF", menu_marker_disable_all_cb },
-  { MT_ADV_CALLBACK, 0,   "DELTA", menu_marker_delta_acb },
+  { MT_CALLBACK, 0,     BI("ALL OFF", Z_alloff), menu_marker_disable_all_cb },
+  { MT_ADV_CALLBACK, 0,   BI("DELTA", Z_delta), menu_marker_delta_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_marker_ops[] = {
-  { MT_CALLBACK, ST_START,         S_RARROW" START",   menu_marker_op_cb },
-  { MT_CALLBACK, ST_STOP,          S_RARROW" STOP",    menu_marker_op_cb },
-  { MT_CALLBACK, ST_CENTER,        S_RARROW" CENTER",  menu_marker_op_cb },
-  { MT_CALLBACK, ST_SPAN,          S_RARROW" SPAN",    menu_marker_op_cb },
-  { MT_CALLBACK, UI_MARKER_EDELAY, S_RARROW" E-DELAY", menu_marker_op_cb },
+  { MT_CALLBACK, ST_START,         BI(S_RARROW" START", S_RARROW Z_start),   menu_marker_op_cb },
+  { MT_CALLBACK, ST_STOP,          BI(S_RARROW" STOP", S_RARROW Z_stop),    menu_marker_op_cb },
+  { MT_CALLBACK, ST_CENTER,        BI(S_RARROW" CENTER", S_RARROW Z_center),  menu_marker_op_cb },
+  { MT_CALLBACK, ST_SPAN,          BI(S_RARROW" SPAN", S_RARROW Z_span),    menu_marker_op_cb },
+  { MT_CALLBACK, UI_MARKER_EDELAY, BI(S_RARROW" E-DELAY", S_RARROW Z_edelay), menu_marker_op_cb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2328,7 +2385,7 @@ const menuitem_t menu_measure_lc[] = {
 const menuitem_t menu_measure_cable[] = {
   { MT_ADV_CALLBACK, MEASURE_NONE,        "OFF",                menu_measure_acb },
   { MT_ADV_CALLBACK, MEASURE_S11_CABLE,   "CABLE\n (S11)",      menu_measure_acb },
-  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%%%", menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_VELOCITY_FACTOR,  "VELOCITY F.\n " R_LINK_COLOR "%d%%", menu_keyboard_acb },
   { MT_ADV_CALLBACK, KM_ACTUAL_CABLE_LEN, "CABLE LENGTH",       menu_keyboard_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
@@ -2380,7 +2437,7 @@ const menuitem_t menu_measure[] = {
 };
 
 // Dynamic menu selector depend from measure mode
-const menuitem_t *menu_measure_list[] = {
+const menuitem_t *const menu_measure_list[] = {
   [MEASURE_NONE] = menu_measure,
 #ifdef __USE_LC_MATCHING__
   [MEASURE_LC_MATH] = menu_measure_lc,
@@ -2401,12 +2458,12 @@ const menuitem_t *menu_measure_list[] = {
 #endif
 
 const menuitem_t menu_marker[] = {
-  { MT_SUBMENU,                0,   "SELECT\nMARKER",              menu_marker_sel    },
-  { MT_ADV_CALLBACK,VNA_MODE_SEARCH,"SEARCH\n " R_LINK_COLOR "%s", menu_vna_mode_acb },
-  { MT_CALLBACK, MK_SEARCH_LEFT,    "SEARCH\n " S_LARROW "LEFT",   menu_marker_search_dir_cb },
-  { MT_CALLBACK, MK_SEARCH_RIGHT,   "SEARCH\n " S_RARROW "RIGHT",  menu_marker_search_dir_cb },
-  { MT_SUBMENU,                0,   "OPERATIONS",                  menu_marker_ops    },
-  { MT_ADV_CALLBACK,           0,   "TRACKING",                    menu_marker_tracking_acb },
+  { MT_SUBMENU,                0,   BI("SELECT\nMARKER", Z_select),              menu_marker_sel    },
+  { MT_ADV_CALLBACK,VNA_MODE_SEARCH,BI("SEARCH\n " R_LINK_COLOR "%s", Z_search "\n" R_LINK_COLOR "%s"), menu_vna_mode_acb },
+  { MT_CALLBACK, MK_SEARCH_LEFT,    BI("SEARCH\n " S_LARROW "LEFT", Z_left),   menu_marker_search_dir_cb },
+  { MT_CALLBACK, MK_SEARCH_RIGHT,   BI("SEARCH\n " S_RARROW "RIGHT", Z_right),  menu_marker_search_dir_cb },
+  { MT_SUBMENU,                0,   BI("OPERATIONS", Z_operations),                  menu_marker_ops    },
+  { MT_ADV_CALLBACK,           0,   BI("TRACKING", Z_track),                    menu_marker_tracking_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
@@ -2433,8 +2490,8 @@ const menuitem_t menu_serial_speed[] = {
 };
 
 const menuitem_t menu_connection[] = {
-  { MT_ADV_CALLBACK, VNA_MODE_CONNECTION, "CONNECTION\n " R_LINK_COLOR "%s", menu_vna_mode_acb },
-  { MT_ADV_CALLBACK, 0, "SERIAL SPEED\n " R_LINK_COLOR "%u", menu_serial_speed_sel_acb },
+  { MT_ADV_CALLBACK, VNA_MODE_CONNECTION, BI("CONNECTION\n " R_LINK_COLOR "%s", Z_connection "\n" R_LINK_COLOR "%s"), menu_vna_mode_acb },
+  { MT_ADV_CALLBACK, 0, BI("SERIAL SPEED\n " R_LINK_COLOR "%u", Z_serial "\n" R_LINK_COLOR "%u"), menu_serial_speed_sel_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 #endif
@@ -2495,8 +2552,8 @@ static UI_FUNCTION_ADV_CALLBACK(menu_rtc_out_acb) {
 }
 
 const menuitem_t menu_rtc[] = {
-  { MT_ADV_CALLBACK, KM_RTC_DATE,  "SET DATE",                               menu_keyboard_acb },
-  { MT_ADV_CALLBACK, KM_RTC_TIME,  "SET TIME",                               menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_RTC_DATE,  BI("SET DATE", Z_setdate),                               menu_keyboard_acb },
+  { MT_ADV_CALLBACK, KM_RTC_TIME,  BI("SET TIME", Z_settime),                               menu_keyboard_acb },
   { MT_ADV_CALLBACK, KM_RTC_CAL,   "RTC CAL\n " R_LINK_COLOR "%+b.3f" S_PPM, menu_keyboard_acb },
   { MT_ADV_CALLBACK, 0,            "RTC 512" S_Hz "\n Led2 %s",              menu_rtc_out_acb },
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
@@ -2524,36 +2581,39 @@ const menuitem_t menu_device[] = {
 };
 
 const menuitem_t menu_config[] = {
-  { MT_CALLBACK,  MENU_CONFIG_TOUCH_CAL, "TOUCH CAL",     menu_config_cb },
-  { MT_CALLBACK, MENU_CONFIG_TOUCH_TEST, "TOUCH TEST",    menu_config_cb },
-  { MT_SUBMENU,                       0, "EXPERT\nSETTINGS", menu_device },
-  { MT_CALLBACK, MENU_CONFIG_SAVE      , "SAVE CONFIG",   menu_config_cb },
+  { MT_CALLBACK,  MENU_CONFIG_TOUCH_CAL, BI("TOUCH CAL", Z_touchcal),     menu_config_cb },
+  { MT_CALLBACK, MENU_CONFIG_TOUCH_TEST, BI("TOUCH TEST", Z_touchtest),    menu_config_cb },
+  { MT_SUBMENU,                       0, BI("EXPERT\nSETTINGS", Z_expert), menu_device },
+  { MT_CALLBACK, MENU_CONFIG_SAVE      , BI("SAVE CONFIG", Z_saveconfig),   menu_config_cb },
 #ifdef __USE_SERIAL_CONSOLE__
-  { MT_SUBMENU,                       0, "CONNECTION",    menu_connection },
+  { MT_SUBMENU,                       0, BI("CONNECTION", Z_connection),    menu_connection },
 #endif
-  { MT_CALLBACK,    MENU_CONFIG_VERSION, "VERSION",       menu_config_cb },
+  { MT_CALLBACK,    MENU_CONFIG_VERSION, BI("VERSION", Z_version),       menu_config_cb },
+#ifdef MENU_ZH
+  { MT_CALLBACK, MENU_CONFIG_LANGUAGE, BI(Z_language " / EN", "English"), menu_config_cb },
+#endif
 #ifdef __LCD_BRIGHTNESS__
-  { MT_ADV_CALLBACK,                  0, "BRIGHTNESS\n " R_LINK_COLOR "%d%%%%", menu_brightness_acb },
+  { MT_ADV_CALLBACK,                  0, BI("BRIGHTNESS\n " R_LINK_COLOR "%d%%", Z_brightness "\n" R_LINK_COLOR "%d%%"), menu_brightness_acb },
 #endif
 #ifdef __USE_RTC__
-  { MT_SUBMENU,                       0, "DATE/TIME",     menu_rtc },
+  { MT_SUBMENU,                       0, BI("DATE/TIME", Z_date),     menu_rtc },
 #endif
   { MT_NEXT, 0, NULL, menu_back } // next-> menu_back
 };
 
 const menuitem_t menu_top[] = {
-  { MT_SUBMENU, 0, "DISPLAY",   menu_display },
-  { MT_SUBMENU, 0, "MARKER",    menu_marker },
-  { MT_SUBMENU, 0, "STIMULUS",  menu_stimulus },
-  { MT_SUBMENU, 0, "CALIBRATE", menu_cal },
-  { MT_SUBMENU, 0, "RECALL",    menu_recall },
+  { MT_SUBMENU, 0, BI("DISPLAY", Z_display),   menu_display },
+  { MT_SUBMENU, 0, BI("MARKER", Z_marker),    menu_marker },
+  { MT_SUBMENU, 0, BI("STIMULUS", Z_stimulus),  menu_stimulus },
+  { MT_SUBMENU, 0, BI("CALIBRATE", Z_calibrate), menu_cal },
+  { MT_SUBMENU, 0, BI("RECALL", Z_recall),    menu_recall },
 #ifdef __VNA_MEASURE_MODULE__
-  { MT_CALLBACK,0, "MEASURE",   menu_measure_cb },
+  { MT_CALLBACK,0, BI("MEASURE", Z_measure),   menu_measure_cb },
 #endif
 #ifdef __USE_SD_CARD__
-  { MT_SUBMENU, 0, "SD CARD",   menu_sdcard },
+  { MT_SUBMENU, 0, BI("SD CARD", Z_sd),   menu_sdcard },
 #endif
-  { MT_SUBMENU, 0, "CONFIG",    menu_config },
+  { MT_SUBMENU, 0, BI("CONFIG", Z_config),    menu_config },
   { MT_ADV_CALLBACK, 0, "%s\nSWEEP", menu_pause_acb },
   { MT_NEXT, 0, NULL, NULL } // sentinel
 };
@@ -2656,12 +2716,43 @@ static void menu_invoke(int item) {
 //=====================================================================================================
 //                                      UI Menu processing
 //=====================================================================================================
+#ifdef MENU_ZH
+// Compact codes are private to menu labels. Keep arbitrary filenames and
+// shell text out of this decoder. Use the existing LCD transfer buffer.
+static void draw_zh_label(const char *text, int x0, int y, int height) {
+  int x = x0;
+  int line = Z_SIZE;
+  const uint8_t *s = (const uint8_t *)text;
+  if (strchr(text, '\n')) line = (height - 1) / 2;
+  else y += (height - Z_SIZE) / 2;
+  while (*s) {
+    unsigned ch = *s++;
+    if (ch == '\n') { x = x0; y += line; continue; }
+    if (ch == R_FGCOLOR[0] && *s) { lcd_set_foreground(*s++); continue; }
+    if (ch < 128) {
+      if (ch >= FONT_START_CHAR && x + FONT_GET_WIDTH(ch) <= LCD_WIDTH)
+        x += lcd_drawchar(ch, x, y + (Z_SIZE - FONT_GET_HEIGHT)/2);
+      continue;
+    }
+    if (ch == 255 && !*s) return;
+    unsigned glyph = ch == 255 ? (unsigned)*s++ - 1 : ch - 128;
+    if (glyph >= ARRAY_COUNT(zh_bits) || x + Z_SIZE > LCD_WIDTH) return;
+    const uint8_t *bits = zh_bits[glyph];
+    for (unsigned j = 0; j < Z_SIZE * Z_SIZE; ++j)
+      spi_buffer[j] = bits[j/8] & (0x80U >> (j%8)) ? foreground_color : background_color;
+    lcd_bulk(x, y, Z_SIZE, Z_SIZE);
+    x += Z_SIZE + 1;
+  }
+}
+#endif
+
 static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
   int i;
   int y = MENU_BUTTON_Y_OFFSET;
   for (i = 0; i < MENU_BUTTON_MAX && m; i++, m = menu_next_item(m), y+=menu_button_height) {
     if ((mask&(1<<i)) == 0) continue;
     button_t button;
+    button.p1.u = 0;
     button.fg = LCD_MENU_TEXT_COLOR;
     button.icon = BUTTON_ICON_NONE;
     // focus only in MENU mode but not in KEYPAD mode
@@ -2680,11 +2771,11 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
       if (m->reference) ((menuaction_acb_t)m->reference)(m->data, &button);
       // Apply custom text, from button label and
       if (button.label[0] == 0)
-        plot_printf(button.label, sizeof(button.label), m->label, button.p1.u);
+        plot_printf(button.label, sizeof(button.label), menu_text(m->label), button.p1.u);
       text = button.label;
 }
     else
-      text = m->label;
+      text = menu_text(m->label);
     // Draw button
     ui_draw_button(LCD_WIDTH-MENU_BUTTON_WIDTH, y, MENU_BUTTON_WIDTH, menu_button_height, &button);
     // Draw icon if need (and add extra shift for text)
@@ -2694,18 +2785,29 @@ static void menu_draw_buttons(const menuitem_t *m, uint32_t mask) {
     } else
       text_offs = LCD_WIDTH-MENU_BUTTON_WIDTH+MENU_BUTTON_BORDER + MENU_TEXT_OFFSET;
     // Draw button text
+#ifdef MENU_ZH
+    if (CHINESE || (m->reference == menu_config_cb && m->data == MENU_CONFIG_LANGUAGE)) {
+      if (m == menu_back) text = Z_back;
+      const unsigned char *p = (const unsigned char *)text;
+      while (*p && *p < 128) ++p;
+      if (*p) {
+        draw_zh_label(text, text_offs, y, menu_button_height);
+        continue;
+      }
+    }
+#endif
     int lines = get_lines_count(text);
 #if _USE_FONT_ != _USE_SMALL_FONT_
     if (menu_button_height < lines * FONT_GET_HEIGHT + 2) {
       lcd_set_font(FONT_SMALL);
-      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, text);
+      lcd_drawstring(text_offs, y+(menu_button_height - lines * sFONT_STR_HEIGHT - 1)/2, "%s", text);
   }
     else {
       lcd_set_font(FONT_NORMAL);
-      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+      lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
   }
 #else
-    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, text);
+    lcd_printf(text_offs, y+(menu_button_height - lines * FONT_STR_HEIGHT + (FONT_STR_HEIGHT - FONT_GET_HEIGHT))/2, "%s", text);
 #endif
   }
   // Erase empty buttons
@@ -2979,8 +3081,8 @@ int32_t keyboard_get_int(void)   {return my_atoi(kp_buf);}
 UI_KEYBOARD_CALLBACK(input_freq) {
   if (b) {
     if (data == ST_VAR && var_freq)
-      plot_printf(b->label, sizeof(b->label), "JOG STEP\n " R_LINK_COLOR "%.3q" S_Hz, var_freq);
-    if (data == ST_STEP) b->p1.f = (float)get_sweep_frequency(ST_SPAN) / (sweep_points - 1);
+      plot_printf(b->label, sizeof(b->label), LOCAL("JOG STEP\n " R_LINK_COLOR "%.3q" S_Hz, Z_jog "\n " R_LINK_COLOR "%.3q" S_Hz), var_freq);
+    if (data == ST_STEP) b->p1.f = sweep_step_hz();
     return;
   }
   set_sweep_frequency(data, keyboard_get_freq());
@@ -2990,7 +3092,7 @@ UI_KEYBOARD_CALLBACK(input_var_delay) {
   (void)data;
   if (b) {
     if (current_props._var_delay)
-      plot_printf(b->label, sizeof(b->label), "JOG STEP\n " R_LINK_COLOR "%F" S_SECOND, current_props._var_delay);
+      plot_printf(b->label, sizeof(b->label), LOCAL("JOG STEP\n " R_LINK_COLOR "%F" S_SECOND, Z_jog "\n " R_LINK_COLOR "%F" S_SECOND), current_props._var_delay);
     return;
   }
   current_props._var_delay = keyboard_get_float();
@@ -3013,7 +3115,7 @@ UI_KEYBOARD_CALLBACK(input_amplitude) {
   if (b) {
     float val = data == 0 ? top : bot;
     if (type == TRC_SWR) val+= 1.0f;
-    plot_printf(b->label, sizeof(b->label), "%s\n " R_LINK_COLOR "%.4F%s", data == 0 ? "TOP" : "BOTTOM", val, trace_info_list[type].symbol);
+    plot_printf(b->label, sizeof(b->label), "%s\n " R_LINK_COLOR "%.4F%s", data == 0 ? LOCAL("TOP", Z_top) : LOCAL("BOTTOM", Z_bottom), val, trace_info_list[type].symbol);
     return;
   }
   float value = keyboard_get_float();
@@ -3028,22 +3130,30 @@ UI_KEYBOARD_CALLBACK(input_amplitude) {
 
 UI_KEYBOARD_CALLBACK(input_scale) {
   (void)data;
-  if (b) return;
+  if (current_trace == TRACE_INVALID) return;
+  if (b) {
+    plot_printf(b->label, sizeof(b->label), LOCAL("SCALE/DIV\n " R_LINK_COLOR "%.4F%s", Z_scale "\n " R_LINK_COLOR "%.4F%s"),
+                get_trace_scale(current_trace), trace_info_list[trace[current_trace].type].symbol);
+    return;
+  }
   set_trace_scale(current_trace, keyboard_get_float());
 }
 
 UI_KEYBOARD_CALLBACK(input_ref) {
   (void)data;
-  if (b) return;
+  if (current_trace == TRACE_INVALID) return;
+  if (b) {
+    plot_printf(b->label, sizeof(b->label), LOCAL("REF POSITION\n " R_LINK_COLOR "%.4F", Z_ref "\n " R_LINK_COLOR "%.4F"), get_trace_refpos(current_trace));
+    return;
+  }
   set_trace_refpos(current_trace, keyboard_get_float());
 }
 
 UI_KEYBOARD_CALLBACK(input_edelay) {
   (void)data;
-  if (current_trace == TRACE_INVALID) return;
-  int ch = trace[current_trace].channel;
+  int ch = current_trace == TRACE_INVALID ? 0 : trace[current_trace].channel;
   if (b) {
-    plot_printf(b->label, sizeof(b->label), "E-DELAY S%d1\n " R_LINK_COLOR "%.7F" S_SECOND, ch + 1, current_props._electrical_delay[ch]);
+    plot_printf(b->label, sizeof(b->label), LOCAL("E-DELAY S%d1\n " R_LINK_COLOR "%.7F" S_SECOND, Z_edelay " S%d1\n " R_LINK_COLOR "%.7F" S_SECOND), ch + 1, current_props._electrical_delay[ch]);
     return;
 }
   set_electrical_delay(ch, keyboard_get_float());
@@ -3083,7 +3193,7 @@ UI_KEYBOARD_CALLBACK(input_xtal) {
 UI_KEYBOARD_CALLBACK(input_harmonic) {
   (void)data;
   if (b) {b->p1.u = config._harmonic_freq_threshold; return;}
-  config._harmonic_freq_threshold = keyboard_get_uint();
+  config._harmonic_freq_threshold = clamp_harmonic_threshold(keyboard_get_uint());
 }
 
 UI_KEYBOARD_CALLBACK(input_vbat) {
@@ -3301,20 +3411,15 @@ static void draw_numeric_input(const char *buf) {
   lcd_fill(x, y, NUM_FONT_GET_WIDTH+2+10, NUM_FONT_GET_HEIGHT);
 }
 
-static void draw_text_input(const char *buf) {
+// The keypad appends or removes one glyph. Keep the unchanged prefix on screen.
+static void draw_text_input(int index, uint8_t glyph, bool erase) {
   lcd_set_colors(LCD_INPUT_TEXT_COLOR, LCD_INPUT_BG_COLOR);
-#if 0
-  uint16_t x = 14 + FONT_STR_WIDTH(5);
-  uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT + NUM_INPUT_HEIGHT)/2;
-  lcd_fill(x, y, FONT_STR_WIDTH(20), FONT_GET_HEIGHT);
-  lcd_printf(x, y, buf);
-#else
-  int n = 2;
-  uint16_t x = 14 + FONT_STR_WIDTH(5);
-  uint16_t y = LCD_HEIGHT-(FONT_GET_HEIGHT*n + NUM_INPUT_HEIGHT)/2;
-  lcd_fill(x, y, FONT_STR_WIDTH(20) * n, FONT_GET_HEIGHT*n);
-  lcd_drawstring_size(buf, x, y, n);
-#endif
+  const int n = 2;
+  int x = 14 + FONT_STR_WIDTH(5);
+  int y = LCD_HEIGHT-(FONT_GET_HEIGHT*n + NUM_INPUT_HEIGHT)/2;
+  for (int i = 0; i < index; ++i) x += n * FONT_GET_WIDTH((uint8_t)kp_buf[i]);
+  if (erase) lcd_fill(x, y, n * FONT_GET_WIDTH(glyph), n * FONT_GET_HEIGHT);
+  else lcd_drawchar_size(glyph, x, y, n);
 }
 
 //=====================================================================================================
@@ -3326,14 +3431,16 @@ static int num_keypad_click(int c, int kp_index) {
     if (kp_index == 0)
       return K_CANCEL;
     if (c >= KP_k && c <= KP_G) {        // Apply k, M, G input (add zeroes and shift . right)
-      uint16_t scale = c - KP_k + 1;
-      scale+= (scale<<1);
-      int i = period_pos(); if (scale + i > NUMINPUT_LEN) scale = NUMINPUT_LEN - i;
-      do {
-        char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
-        kp_buf[i+1] = kp_buf[i];
-        kp_buf[i++] = v;
-      } while (--scale);
+      int scale = (c - KP_k + 1) * 3;
+      int i = period_pos();
+      if (i < NUMINPUT_LEN) {
+        if (scale > NUMINPUT_LEN - i) scale = NUMINPUT_LEN - i;
+        while (scale--) {
+          char v = kp_buf[i+1]; if (v == 0 || kp_buf[i] == 0) {v = '0'; kp_buf[i+2] = 0;}
+          kp_buf[i+1] = kp_buf[i];
+          kp_buf[i++] = v;
+        }
+      }
     } else if (c >= KP_m && c <= KP_p) { // Apply m, u, n, p input (add format at end for atof function)
       const char prefix[] = {'m', 'u', 'n', 'p'};
       kp_buf[kp_index  ] = prefix[c - KP_m];
@@ -3372,11 +3479,12 @@ static int txt_keypad_click(int c, int kp_index) {
     if (kp_index == 0)
       return K_CANCEL;
     --kp_index;
+    draw_text_input(kp_index, kp_buf[kp_index], true);
   } else if (kp_index < TXTINPUT_LEN) { // any other text input
+    draw_text_input(kp_index, c, false);
     kp_buf[kp_index++] = c;
   }
   kp_buf[kp_index] = '\0';
-  draw_text_input(kp_buf);
   return K_CONTINUE;
 }
 
@@ -3496,13 +3604,16 @@ static void lever_search_marker(int status) {
 //      6791 ->  5000
 //       341 ->   200
 static freq_t step_round(freq_t v) {
-  // decade step
+  // decade step (cap x so x*10 and x*5 cannot overflow uint32_t)
   freq_t nx, x = 1;
-  while((nx = x*10) < v) x = nx;
+  while (x <= 400000000u && (nx = x * 10) < v) x = nx;
   // 1-2-5 step
   if (x * 2 > v) return x;
-  if (x * 5 > v) return x * 2;
-  return x * 5;
+  if (x <= 400000000u) {
+    if (x * 5 > v) return x * 2;
+    return x * 5;
+  }
+  return x * 2;
 }
 
 static void lever_frequency(uint16_t status) {
@@ -3516,12 +3627,21 @@ static void lever_frequency(uint16_t status) {
     else                     {mode = ST_SPAN;  freq = get_sweep_frequency(ST_SPAN);}
   }
   if (mode == ST_SPAN && !var_freq) {
-    if (status & EVT_UP  ) freq = step_round(freq*4 + 1);
-    if (status & EVT_DOWN) freq = step_round(freq   - 1);
+    if (status & EVT_UP  ) freq = (freq >= FREQUENCY_MAX / 4) ? FREQUENCY_MAX : step_round(freq * 4 + 1);
+    if (status & EVT_DOWN) {
+      if (freq == 0) { while (btn_wait_release() != 0); return; }
+      freq = step_round(freq - 1);
+    }
   } else {
     freq_t step = var_freq ? var_freq : step_round(get_sweep_frequency(ST_SPAN) / 4);
-    if (status & EVT_UP  ) freq+= step;
-    if (status & EVT_DOWN) freq-= step;
+    if (status & EVT_UP  ) {
+      if (step > FREQUENCY_MAX || freq > FREQUENCY_MAX - step) { while (btn_wait_release() != 0); return; }
+      freq += step;
+    }
+    if (status & EVT_DOWN) {
+      if (freq < step || freq - step < FREQUENCY_MIN) { while (btn_wait_release() != 0); return; }
+      freq -= step;
+    }
   }
   while (btn_wait_release() != 0);
   if (freq > FREQUENCY_MAX || freq < FREQUENCY_MIN) return;

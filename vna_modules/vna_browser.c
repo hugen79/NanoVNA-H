@@ -63,6 +63,38 @@ static void browser_get_button_pos(int idx, browser_btn_t *b) {
   }
 }
 
+// Keep the ASCII font and the fixed-width buttons safe for arbitrary SD names.
+static char browser_safe_name_char(uint8_t c) {
+  return c >= 0x20 && c <= 0x7E ? (char)c : '?';
+}
+
+static void browser_format_name(char *dst, size_t dst_size, const char *src, int max_chars) {
+  size_t len = strlen(src);
+  size_t limit = max_chars > 0 ? (size_t)max_chars : 0;
+  size_t head, tail, out = 0;
+  if (limit > dst_size - 1) limit = dst_size - 1;
+  if (len <= limit) {
+    head = len;
+    tail = 0;
+  } else if (limit >= 4) {
+    head = (limit - 3) / 2;
+    tail = limit - 3 - head;
+  } else {
+    head = limit;
+    tail = 0;
+  }
+  for (size_t i = 0; i < head; ++i)
+    dst[out++] = browser_safe_name_char((uint8_t)src[i]);
+  if (head + tail < len && tail) {
+    dst[out++] = '.';
+    dst[out++] = '.';
+    dst[out++] = '.';
+  }
+  for (size_t i = len - tail; i < len; ++i)
+    dst[out++] = browser_safe_name_char((uint8_t)src[i]);
+  dst[out] = 0;
+}
+
 static void browser_draw_button(int idx, const char *txt) {
   if (idx < 0) return;
   button_t b;
@@ -74,7 +106,12 @@ static void browser_draw_button(int idx, const char *txt) {
   b.border = (idx == selection) ? BROWSER_BUTTON_BORDER|BUTTON_BORDER_FALLING : BROWSER_BUTTON_BORDER|BUTTON_BORDER_RISE;
   if (txt == NULL) b.border|= BUTTON_BORDER_NO_FILL;
   ui_draw_button(btn.x, btn.y, btn.w, btn.h, &b);
-  if (txt) lcd_printf(btn.x + btn.ofs, btn.y + (btn.h - FONT_STR_HEIGHT) / 2, txt);
+  if (txt) {
+    char text[FF_LFN_BUF + 1];
+    int avail = (int)btn.w - (int)btn.ofs - 1;
+    browser_format_name(text, sizeof(text), txt, avail > 0 ? avail / FONT_WIDTH : 0);
+    lcd_printf(btn.x + btn.ofs, btn.y + (btn.h - FONT_STR_HEIGHT) / 2, "%s", text);
+  }
 }
 
 static bool compare_ext(const char *name, const char *ext) {
@@ -124,13 +161,17 @@ repeat:
   if (f_open(fs_file, fno.fname, FA_READ) != FR_OK) return;
   //  START_PROFILE;
   const char *error = load(fs_file, &fno, keypad_mode);
-  f_close(fs_file);
+  FRESULT close_result = sd_close_file();
+  if (close_result != FR_OK && error == NULL)
+    error = "SD close failed";
   //  STOP_PROFILE;
   // Check, need continue load next or previous file
   bool need_continue = file_opt[keypad_mode].opt & FILE_OPT_CONTINUE;
   if (error) {
+    char display[FF_LFN_BUF + 1];
+    browser_format_name(display, sizeof(display), fno.fname, (MESSAGE_BOX_WIDTH - 20) / FONT_WIDTH);
     lcd_clear_screen();
-    ui_message_box(error, fno.fname, need_continue ? 100 : 2000);
+    ui_message_box(error, display, need_continue ? 100 : 2000);
   }
   if (!need_continue) return;
 

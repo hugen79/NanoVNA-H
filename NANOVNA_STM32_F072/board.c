@@ -93,6 +93,11 @@ void boardDFUEnter(void) {
  * any other initialization.
  */
 void __early_init(void) {
+  // The F0 system bootloader runs with MEM_MODE = system memory and jumps to the application
+  // without clearing that remap. Cortex-M0 has no VTOR, so the application would keep using the
+  // bootloader's vector table and interrupts (USB included) never reach the new firmware; the
+  // host then still sees a DFU device after "leave". Map the main Flash back at address 0 before
+  // any interrupt can fire (ST LAT0468 "STM32F0 ... Leave DFU Mode cannot run user code").
   if (needDFU()) {
     // require irq
     __enable_irq();
@@ -107,6 +112,18 @@ void __early_init(void) {
     ((void (*)(void))(*((uint32_t *)(STM32F072xB_SYSTEM_MEMORY + 4))))();
     while (1);
   }
+
+  // Also after a DFU "leave" the bootloader jumps here without resetting the MCU, so the
+  // application inherits its memory remap. Clear it with interrupts masked for the few
+  // instructions, then restore the interrupt state.
+  const uint32_t primask = __get_PRIMASK();
+  __disable_irq();
+  RCC->APB2ENR |= RCC_APB2ENR_SYSCFGEN;
+  SYSCFG->CFGR1 &= ~SYSCFG_CFGR1_MEM_MODE;
+  __DSB();
+  __ISB();
+  if (!primask)
+    __enable_irq();
 
   stm32_clock_init();
 }

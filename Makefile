@@ -10,17 +10,15 @@ endif
 #TARGET=F303
 
 # Compiler options here.
+BILINGUAL ?= yes
+ifeq ($(BILINGUAL)-$(TARGET),yes-F072)
+  USE_OPT ?= -Os -ggdb -fomit-frame-pointer --specs=nano.specs -fstack-usage -std=c11
+endif
 ifeq ($(USE_OPT),)
- ifeq ($(TARGET),F303)
 USE_OPT = -O2 -fno-inline-small-functions -ggdb -fomit-frame-pointer -falign-functions=16 --specs=nano.specs -fstack-usage -std=c11
-#USE_OPT+=-fstack-protector-strong
- else
-USE_OPT = -O2 -fno-inline-small-functions -ggdb -fomit-frame-pointer -falign-functions=16 --specs=nano.specs -fstack-usage -std=c11
- endif
 endif
 # additional options, use math optimisations
 USE_OPT+= -ffast-math -fsingle-precision-constant
-#USE_OPT+= -D__MS5351__
 # additional size optimisations (also give small speedup)
 USE_OPT+= -fno-reorder-blocks
 # small size optimisations (slowdown code)
@@ -73,7 +71,7 @@ endif
 ##############################################################################
 
 ifeq ($(VERSION),)
-  VERSION="$(shell git describe --tags)"
+  VERSION=1.2.52
 endif
 
 ##############################################################################
@@ -86,7 +84,7 @@ endif
 # Stack size to be allocated to the Cortex-M process stack. This stack is
 # the stack used by the main() thread.
 ifeq ($(USE_PROCESS_STACKSIZE),)
-  USE_PROCESS_STACKSIZE = 0x200
+  USE_PROCESS_STACKSIZE = 0x280
 endif
 # Stack size to the allocated to the Cortex-M main/exceptions stack. This
 # stack is used for processing interrupts and exceptions.
@@ -110,7 +108,7 @@ endif
 
 # Imported source files and paths
 #CHIBIOS = ../ChibiOS-RT
-CHIBIOS = ChibiOS
+CHIBIOS ?= ChibiOS
 PROJ = .
 # Startup files.
 # HAL-OSAL files (optional).
@@ -255,7 +253,25 @@ ifeq ($(TARGET),F303)
 else
  UDEFS = -DARM_MATH_CM0 -DVERSION=\"$(VERSION)\" 
 endif
+# Clock generator variant: SI=Si5351, MS=MS5351, ZK=ZeeTK/SJWCH5351.
+# Default to the existing ZeeTK build for compatibility.
+CLOCK ?= ZK
+ifeq ($(CLOCK),SI)
+ UDEFS += -D__SI5351__
+else ifeq ($(CLOCK),MS)
+ UDEFS += -D__MS5351__
+else ifeq ($(CLOCK),ZK)
+ UDEFS += -D__ZEETK__
+else
+ $(error Unsupported CLOCK '$(CLOCK)' (use SI, MS, or ZK))
+endif
 #Enable if use RTC and need auto select source LSE or LSI
+ifeq ($(BILINGUAL),yes)
+ UDEFS += -DMENU_ZH
+endif
+ifeq ($(SD_SLOW),yes)
+ UDEFS += -DSD_SPI_SLOW
+endif
 UDEFS+= -DVNA_AUTO_SELECT_RTC_SOURCE
 #Enable if install external 32.768kHz clock quartz on PC14 and PC15 pins on STM32 CPU and no VNA_AUTO_SELECT_RTC_SOURCE
 #UDEFS+= -DVNA_USE_LSE
@@ -277,11 +293,40 @@ ULIBS = -lm
 # End of user defines
 ##############################################################################
 
+ifeq ($(BUILDDIR),)
+  BUILDDIR = build
+endif
+ifeq ($(BUILDDIR),.)
+  BUILDDIR = build
+endif
+DEPDIR = $(BUILDDIR)/dep
 RULESPATH = $(CHIBIOS)/os/common/startup/ARMCMx/compilers/GCC
-include $(RULESPATH)/rules.mk
+ifneq ($(wildcard $(RULESPATH)/rules.mk),)
+  $(shell mkdir -p "$(BUILDDIR)" && sed 's#\.dep#$(DEPDIR)#g' "$(RULESPATH)/rules.mk" > "$(BUILDDIR)/chibios-rules.mk")
+  include $(BUILDDIR)/chibios-rules.mk
+else
+  include $(RULESPATH)/rules.mk
+endif
 
-flash: build/$(PROJECT).bin
-	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/$(PROJECT).bin
+# Retain speed optimization on RF and DSP even in the compact F072 build.
+ifeq ($(BILINGUAL)-$(TARGET),yes-F072)
+$(addprefix $(OBJDIR)/, dsp.o si5351.o vna_math.o): COPT += -O2
+endif
+COLD_OBJS = $(addprefix $(OBJDIR)/, ui.o data_storage.o lcd.o hardware.o chprintf.o ff.o ffunicode.o \
+             common.o usbcfg.o hal_usb.o hal_serial_usb.o hal_serial.o hal_usb_lld.o)
+$(COLD_OBJS): COPT += -Os
+
+# Fail the build if spi_buffer slips off 4-byte alignment under -Os or future linker changes
+POST_MAKE_ALL_RULE_HOOK: $(BUILDDIR)/$(PROJECT).elf
+	@addr=$$($(TRGT)nm "$(BUILDDIR)/$(PROJECT).elf" | awk '$$3 == "spi_buffer" { print $$1; exit }'); \
+	test -n "$$addr" || { echo "ERROR: spi_buffer missing from $(BUILDDIR)/$(PROJECT).elf" >&2; exit 1; }; \
+	last=$${addr#$${addr%?}}; \
+	case "$$last" in 0|4|8|c|C) ;; *) \
+	  echo "ERROR: spi_buffer in $(BUILDDIR)/$(PROJECT).elf at 0x$$addr is not 4-byte aligned" >&2; exit 1 ;; \
+	esac
+
+flash: $(BUILDDIR)/$(PROJECT).bin
+	dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D $(BUILDDIR)/$(PROJECT).bin
 
 dfu:
 	-@printf "reset dfu\r" >/dev/cu.usbmodem401
@@ -293,4 +338,3 @@ else
 	@etags *.[ch] NANOVNA_STM32_F072/*.[ch] $(shell find ChibiOS/os/hal/ports/STM32/STM32F0xx ChibiOS/os -name \*.\[ch\] -print) 
 endif
 	@ls -l TAGS
-

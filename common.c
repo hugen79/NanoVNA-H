@@ -89,7 +89,19 @@ float my_atof(const char *p) {
   }
   if (*p) {
     int exp = 0;
-    if (*p == 'e' || *p == 'E') exp = my_atoi(&p[1]);
+    if (*p == 'e' || *p == 'E') {
+      bool eneg = false;
+      p++;
+      if (*p == '-') { eneg = true; p++; }
+      else if (*p == '+') p++;
+      uint32_t c;
+      while ((c = (uint32_t)(unsigned char)(*p - '0')) < 10u) {
+        if (exp < 38)
+          exp = exp * 10 + (int)c;
+        p++;
+      }
+      if (eneg) exp = -exp;
+    }
     else if (*p == 'G') exp =  9; // Giga
     else if (*p == 'M') exp =  6; // Mega
     else if (*p == 'k') exp =  3; // kilo
@@ -97,6 +109,8 @@ float my_atof(const char *p) {
     else if (*p == 'u') exp = -6; // micro
     else if (*p == 'n') exp = -9; // nano
     else if (*p == 'p') exp =-12; // pico
+    if (exp >  38) exp =  38;
+    if (exp < -38) exp = -38;
     if (exp > 0) do {x*= 1e+1f;} while (--exp);
     if (exp < 0) do {x*= 1e-1f;} while (++exp);
   }
@@ -191,18 +205,18 @@ void swap_bytes(uint16_t *buf, int size) {
  * RLE packbits compression algorithm
  */
 int packbits(char *source, char *dest, int size) {
-  int i = 0, rle, l, pk = 0, sz = 0;
+  int i = 0, rle, l, pk = 0, sz = -1; // Offset zero is a valid literal header.
   while ((l = size - i) > 0) {
     if (l > 128) l = 128;                              // Limit search RLE block size to 128
     char c = source[i++];                              // Get next byte and write to block
-    for (rle = 0; c == source[i + rle] && --l; rle++); // Calculate this byte RLE sequence size = rle + 1
-    if (sz && rle < 2) rle = 0;                        // Ignore (rle + 1) < 3 sequence on run non RLE input
-    else if (sz == 0 || rle > 0) sz = pk++;            // Reset state or RLE sequence found -> start new block
+    for (rle = 0; --l && c == source[i + rle]; rle++);
+    if (sz >= 0 && rle < 2) rle = 0;
+    else sz = pk++;
     dest[pk++] = c;                                    // Write char to block
     if (rle > 0) {i+= rle; dest[sz] = -rle;}           // Write RLE sequence size and go to new block
     else if ((dest[sz] = pk - sz - 2) < 127)           // Continue write non RLE data while 1 + (non_rle + 1) < 127
       continue;
-    sz = 0;                                            // Block complete
+    sz = -1;                                           // Block complete
   }
   return pk;
 }
