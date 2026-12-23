@@ -633,6 +633,15 @@ static void test_time_domain_window(void) {
   puts("PASS: Kaiser series, normalization and active-grid writeback");
 }
 
+static void test_data_command_is_waitable(void) {
+  char line[] = "data 0";
+  const VNAShellCommand *scp = VNAShell_parceLine(line);
+  CHECK(scp != NULL);
+  CHECK(strcmp(scp->sc_name, "data") == 0);
+  CHECK((scp->flags & CMD_WAIT_MUTEX) != 0);
+  puts("PASS: data command waits for a coherent sweep snapshot");
+}
+
 int main(void) {
   test_time_domain_window();
   test_shell_stimulus_keywords();
@@ -641,5 +650,6 @@ int main(void) {
   test_syn05_enhanced_response_scan();
   test_syn02_scan_cal_grid_restore();
   test_syn19_single_point_freq();
+  test_data_command_is_waitable();
   return 0;
 }
